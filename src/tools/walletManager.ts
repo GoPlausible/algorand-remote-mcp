@@ -10,6 +10,7 @@ import { grantHelpers } from "../oauth-provider";
 import { type Env, type Props, VaultResponse } from "../types";
 import { ResponseProcessor } from "../utils";
 import {
+	checkSubjectBinding,
 	createKeypair,
 	createNewEntity,
 	deleteEntity,
@@ -17,7 +18,7 @@ import {
 	deleteKeypair,
 	getPublicKey,
 	getUserAddress,
-	subjectBindingKey,
+	readAccount,
 } from "../utils/vaultManager";
 import { revokeOwnSession } from "../workers-oauth-utils";
 
@@ -48,13 +49,6 @@ export function getAccountFromMnemonic(mnemonic: string | undefined): algosdk.Ac
 		console.error("Invalid mnemonic:", error);
 		return null;
 	}
-}
-
-/**
- * Build a VAULT_ENTITIES KV key from a provider and an email or entity ID
- */
-export function providerKey(provider: string, emailOrEntityId: string | null): string {
-	return `${provider}--${emailOrEntityId}`;
 }
 
 /**
@@ -101,63 +95,67 @@ export async function registerWalletTools(
 		async () => {
 			try {
 				const publicKeyResult = await getPublicKey(env, props.email, props.provider);
-				let providerEmail = providerKey(props.provider, props.email);
-				let entityId: string | null = await env.VAULT_ENTITIES.get(providerEmail);
-				let providerEntity: string | null = providerKey(props.provider, entityId);
+				// The account store is read only here: vault-worker's entity delete and create below
+				// change its rows
+				const account = await readAccount(env, props.provider, props.email);
+				const entityId = account?.entityId ?? null;
+				const roleId = account?.uuid ?? null;
 				console.log("Wallet reset: current entity", { provider: props.provider, entityId });
-				let roleId = null;
-				if (entityId) {
-					console.log(`Fetching role ID from KV for entity ${entityId}`);
-					providerEntity = providerKey(props.provider, entityId);
-					roleId = await env.VAULT_ENTITIES.get(providerEntity);
-				}
 				if (!roleId || !entityId) {
-					console.log("Wallet reset: no role or entity ID in KV", {
+					console.log("Wallet reset: no role or entity ID in the account store", {
 						provider: props.provider,
 						clientId: props.clientId,
-						userId: props.id,
 						hasEntityId: !!entityId,
 						hasRoleId: !!roleId,
 					});
-					throw new Error("Role or entity ID not found in KV store");
+					throw new Error("Role or entity ID not found in the account store");
 				}
 
 				if (publicKeyResult.success && !publicKeyResult.error) {
 					// For vault-based accounts, create a new keypair in the vault
-					console.log("Creating new vault-based keypair for user:", props.id);
+					console.log("Wallet reset: replacing the account", {
+						provider: props.provider,
+						entityId,
+					});
 
-					// Delete existing keypair if it exists
-					// Note: This would require a delete endpoint in the vault worker
-
-					// Create new keypair
+					// Delete the existing keypair, then the entity and its role; vault-worker's
+					// entity delete also removes the account's rows (name, UUID, subject binding)
 					await deleteKeypair(env, props.email, props.provider);
 
 					await deleteEntity(env, props.email, entityId, roleId, props.provider);
 					console.log("Deleted entity and role:", { provider: props.provider, entityId });
 
-					providerEmail = providerKey(props.provider, props.email);
-					providerEntity = providerKey(props.provider, entityId);
-					await env.VAULT_ENTITIES.delete(providerEmail);
-					await env.VAULT_ENTITIES.delete(providerEntity);
-					// The Vault worker deletes this binding itself from its fix #7 on; deleting it here too is harmless
-					await env.VAULT_ENTITIES.delete(subjectBindingKey(props.provider, entityId));
-					console.log("Deleted the account's KV keys:", {
-						provider: props.provider,
-						entityId,
-					});
-					const entityResult = await createNewEntity(env, props.email, props.provider);
+					// The new account belongs to the same provider user: vault-worker binds it
+					const entityResult = await createNewEntity(
+						env,
+						props.email,
+						props.provider,
+						props.id ? String(props.id) : undefined,
+					);
 					console.log("New entity created:", {
 						success: entityResult.success,
+						exists: !!entityResult.exists,
 						entityId: entityResult.entityId,
 					});
-					if (entityResult.success && entityResult.entityId) {
-						// The new account belongs to the same provider user (see checkSubjectBinding)
-						await env.VAULT_ENTITIES.put(
-							subjectBindingKey(props.provider, entityResult.entityId),
-							String(props.id),
+					if (entityResult.busy) {
+						throw new Error(
+							entityResult.error || "The wallet is being created; try again",
 						);
 					}
-					await new Promise((resolve) => setTimeout(resolve, 500));
+					if (entityResult.exists) {
+						// Created by another request since the delete: it must still be this user's
+						const subjectProblem = await checkSubjectBinding(
+							env,
+							props.provider,
+							props.email,
+							props.id ? String(props.id) : undefined,
+						);
+						if (subjectProblem) {
+							throw new Error(subjectProblem);
+						}
+					} else if (!entityResult.success) {
+						throw new Error(entityResult.error || "Failed to create the new account");
+					}
 					const keypairResult = await createKeypair(env, props.email, props.provider);
 
 					if (!keypairResult.success) {
@@ -175,21 +173,20 @@ export async function registerWalletTools(
 
 					// Convert the public key to an Algorand address
 					const address = addressFromBase64PublicKey(newPublicKeyResult.publicKey);
-					providerEmail = providerKey(props.provider, props.email);
-					entityId = await env.VAULT_ENTITIES?.get(providerEmail);
-					providerEntity = providerKey(props.provider, entityId);
-					console.log("Wallet reset: new entity", { provider: props.provider, entityId });
-					if (!entityId) {
-						throw new Error(`No entity ID found for ${providerEmail}`);
+					const newAccount = await readAccount(env, props.provider, props.email);
+					console.log("Wallet reset: new entity", {
+						provider: props.provider,
+						entityId: newAccount?.entityId ?? null,
+					});
+					if (!newAccount) {
+						throw new Error("No entity ID found for the new account");
 					}
-					console.log(`Fetching role ID from KV for entity ${providerEntity}`);
-					roleId = await env.VAULT_ENTITIES?.get(providerEntity);
-					if (!roleId) {
-						throw new Error(`No Role ID found for entity: ${providerEntity}`);
+					if (!newAccount.uuid) {
+						throw new Error("No Role ID found for the new account");
 					}
 					return ResponseProcessor.processResponse({
 						address,
-						role: roleId,
+						role: newAccount.uuid,
 						user: props.email,
 						provider: props.provider,
 					});
@@ -225,17 +222,6 @@ export async function registerWalletTools(
 	//           }]
 	//         };
 	//       }
-	//       let providerEmail = `${props.provider}--${props.email}`
-	//
-	//       const entityId = await env.VAULT_ENTITIES?.get(providerEmail);
-	//       // let providerEntity = `${props.provider}--${entityId}`
-	//
-	//       console.log(`Entity ID for ${props.email} from KV store:`, entityId);
-	//       // let roleId = null;
-	//       // if (!!entityId) {
-	//       //   console.log(`Fetching role ID from KV for entity ${providerEntity}`);
-	//       //   roleId = await env.VAULT_ENTITIES?.get(providerEntity);
-	//       // }
 	//       return ResponseProcessor.processResponse({
 	//         publicKey: publicKeyResult.publicKey,
 	//         format: 'base64',
@@ -272,18 +258,6 @@ export async function registerWalletTools(
 	//           }]
 	//         };
 	//       }
-	//       let providerEmail = `${props.provider}--${props.email}`
-	//       const entityId = await env.VAULT_ENTITIES?.get(providerEmail);
-	//       let providerEntity = `${props.provider}--${entityId}`
-	//       console.log(`Entity ID for ${providerEmail} from KV store:`, providerEntity);
-	//
-	//       // let roleId = null;
-	//       // if (!!entityId) {
-	//       //   console.log(`Fetching role ID from KV for entity ${providerEntity}`);
-	//       //   roleId = await env.VAULT_ENTITIES?.get(providerEntity);
-	//       // }
-	//
-	//
 	//       return ResponseProcessor.processResponse({
 	//         address,
 	//         // role: roleId,
@@ -308,15 +282,13 @@ export async function registerWalletTools(
 		{},
 		async () => {
 			try {
-				const providerEmail = providerKey(props.provider, props.email);
-				const entityId = await env.VAULT_ENTITIES?.get(providerEmail);
-				const providerEntity = providerKey(props.provider, entityId);
-				console.log("Entity ID from KV store:", { provider: props.provider, entityId });
-				let roleId = null;
-				if (entityId) {
-					console.log(`Fetching role ID from KV for entity ${providerEntity}`);
-					roleId = await env.VAULT_ENTITIES?.get(providerEntity);
-				}
+				const account = await readAccount(env, props.provider, props.email);
+				const entityId = account?.entityId ?? null;
+				const roleId = account?.uuid ?? null;
+				console.log("Entity ID from the account store:", {
+					provider: props.provider,
+					entityId,
+				});
 				if (!entityId) {
 					return {
 						content: [
@@ -362,16 +334,6 @@ export async function registerWalletTools(
 					],
 				};
 			}
-			const providerEmail = providerKey(props.provider, props.email);
-			const entityId = await env.VAULT_ENTITIES?.get(providerEmail);
-			const providerEntity = providerKey(props.provider, entityId);
-			console.log("Entity ID from KV store:", { provider: props.provider, entityId });
-			// let roleId = null;
-			// if (!!entityId) {
-			//   console.log(`Fetching role ID from KV for entity ${providerEntity}`);
-			//   roleId = await env.VAULT_ENTITIES?.get(providerEntity);
-			// }
-
 			try {
 				// Get address using the unified approach
 				const address = await getUserAddress(env, props.email, props.provider);

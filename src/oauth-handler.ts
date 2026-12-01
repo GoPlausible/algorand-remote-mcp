@@ -34,7 +34,7 @@ import {
 interface OAuthEnv {
 	PENDING_LOGINS: DurableObjectNamespace<PendingLogins>; // Pending login steps, one object each
 	OAUTH_PROVIDER: OAuthHelpers;
-	OAUTH_KV: KVNamespace; // KV namespace for OAuth client data
+	OAUTH_DB: D1Database; // the token store's D1 database (clients, grants, tokens)
 	COOKIE_ENCRYPTION_KEY: string;
 	GOOGLE_CLIENT_ID: string;
 	GOOGLE_CLIENT_SECRET: string;

@@ -1,6 +1,11 @@
 /**
  * VaultManager for Algorand Remote MCP
  * Provides utility functions for interacting with the Hashicorp Vault worker
+ *
+ * Accounts live in the dOAuth account store, the D1 database `doauth-accounts` (binding ACCOUNTS_DB),
+ * shared with doauth.org. This server only reads it (readAccount): doauth's client-worker and
+ * vault-worker are its only writers (the owner's decision, 2026-12-01). Accounts are created, bound
+ * to the provider's user ID and deleted through vault-worker's routes (HCV_WORKER).
  */
 
 import * as algosdk from "algosdk";
@@ -13,6 +18,23 @@ import type {
 	SignatureResponse,
 	VerificationResponse,
 } from "../types";
+
+/** What a caller is told while another request is creating the same account */
+const WALLET_BEING_CREATED = "The wallet is being created; try again in a few seconds";
+
+/**
+ * The error text for a refused vault-worker request. A 503 means another request is creating this
+ * account right now (vault-worker holds a claim on the name and sends Retry-After): try again.
+ */
+async function refusalText(response: Response): Promise<string> {
+	if (response.status === 503) {
+		const seconds = Number(response.headers.get("Retry-After"));
+		return Number.isFinite(seconds) && seconds > 0
+			? `The wallet is being created; try again in ${seconds} seconds`
+			: WALLET_BEING_CREATED;
+	}
+	return response.text();
+}
 
 /**
  * Create a new Ed25519 keypair in the vault
@@ -48,7 +70,7 @@ export async function createKeypair(
 		);
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await refusalText(response);
 			console.error("Failed to create keypair in vault:", errorText);
 			return { success: false, keyName: keyName, error: errorText };
 		}
@@ -88,7 +110,7 @@ export async function deleteKeypair(
 		);
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await refusalText(response);
 			console.error("Failed to delete keypair in vault:", errorText);
 			return { success: false, keyName: keyName, error: errorText };
 		}
@@ -130,7 +152,7 @@ export async function deleteEntity(
 		);
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await refusalText(response);
 			console.error("Failed to delete entity in vault:", errorText);
 			return { success: false, keyName: keyName, error: errorText };
 		}
@@ -171,7 +193,7 @@ export async function getPublicKey(
 		);
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await refusalText(response);
 			console.error("Failed to get public key from vault:", errorText);
 			return { success: false, error: errorText };
 		}
@@ -218,7 +240,7 @@ export async function signWithTransit(
 		);
 
 		if (!response.ok) {
-			const errorText = await response.text();
+			const errorText = await refusalText(response);
 			console.error("Failed to sign data with vault:", errorText);
 			return { success: false, error: errorText };
 		}
@@ -308,21 +330,49 @@ export async function getUserAddress(
 }
 
 /**
- * VAULT_ENTITIES key that binds an account (a Vault entity) to the provider's permanent user ID.
- * A protocol store: doauth's client-worker and the Vault worker use the same key.
+ * An account in the dOAuth account store: its Vault entity ID, and its UUID, which names the account's
+ * Vault entity, alias, OIDC role and Transit key (the role `wallet_get_role` returns)
  */
-export function subjectBindingKey(provider: string, entityId: string): string {
-	return `sub:${provider}:${entityId}`;
+export interface StoredAccount {
+	entityId: string;
+	/** null only for an account whose UUID mapping is missing (a half-created account) */
+	uuid: string | null;
+}
+
+/** A ready account's entity ID and UUID (schema: doauth's vault-worker/migrations/0001_accounts_store.sql) */
+const READ_ACCOUNT_SQL = `SELECT a.entity_id, e.uuid FROM vault_accounts a
+	LEFT JOIN vault_entities e ON e.provider = a.provider AND e.entity_id = a.entity_id
+	WHERE a.provider = ? AND a.name = ? AND a.entity_id IS NOT NULL`;
+
+/**
+ * Reads an account from the dOAuth account store (D1 database `doauth-accounts`, binding
+ * ACCOUNTS_DB). Read only: this server never writes the store; vault-worker's routes do.
+ * @param name The account name: the email, or the X username
+ * @returns null when there is no account, or one is still being created
+ */
+export async function readAccount(
+	env: Env,
+	provider: string,
+	name: string,
+): Promise<StoredAccount | null> {
+	if (!env.ACCOUNTS_DB) {
+		throw new Error("The ACCOUNTS_DB binding is missing");
+	}
+	const row = await env.ACCOUNTS_DB.prepare(READ_ACCOUNT_SQL)
+		.bind(provider, name)
+		.first<{ entity_id: string; uuid: string | null }>();
+	return row ? { entityId: row.entity_id, uuid: row.uuid ?? null } : null;
 }
 
 /**
  * Ties each Vault account to the provider's permanent user ID, so that a recycled email or X handle
- * cannot inherit another person's account (the same check, on the same keys, as doauth's
- * checkSubjectBinding). An account with no binding yet is bound to this caller on first use; new
- * accounts are bound by ensureUserAccount when it creates them.
+ * cannot inherit another person's account (the same rule as doauth's checkSubjectBinding). It asks
+ * vault-worker (`POST <provider>/v1/identity/subject`), which binds an account that has no binding
+ * yet to this caller, atomically, and answers whether the account is this caller's. New accounts are
+ * bound by vault-worker when ensureUserAccount creates them with their subject.
  * @param keyName The account name: the email, or the X username
  * @param subjectId The provider's permanent user ID (`props.id`)
- * @returns null when the caller may use the account, otherwise why not
+ * @returns null when the caller may use the account (or there is none yet), otherwise why not
  */
 export async function checkSubjectBinding(
 	env: Env,
@@ -330,29 +380,44 @@ export async function checkSubjectBinding(
 	keyName: string,
 	subjectId: string | undefined,
 ): Promise<string | null> {
-	if (!env.VAULT_ENTITIES) {
-		return "The account store is not configured";
+	if (!env.HCV_WORKER) {
+		return "The Vault worker is not configured";
 	}
 	if (!subjectId) {
 		return "The access token does not carry the provider's user ID";
 	}
-	const entityId: string | null = await env.VAULT_ENTITIES.get(`${provider}--${keyName}`);
-	if (!entityId) {
-		// No account yet: ensureUserAccount creates it and binds it
-		return null;
+	let response: Response;
+	try {
+		response = await env.HCV_WORKER.fetch(
+			`${env.HCV_WORKER_URL}/${provider}/v1/identity/subject`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ name: keyName, subject: String(subjectId) }),
+			},
+		);
+	} catch (error: any) {
+		console.error("Subject check: the Vault worker could not be reached:", {
+			provider,
+			error: error?.name,
+		});
+		return "The account's owner could not be checked; try again";
 	}
-	const bindingKey = subjectBindingKey(provider, entityId);
-	const boundSubject: string | null = await env.VAULT_ENTITIES.get(bindingKey);
-	if (!boundSubject) {
-		await env.VAULT_ENTITIES.put(bindingKey, String(subjectId));
-		console.log("Bound an existing account to its provider user:", { provider, entityId });
-		return null;
+	switch (response.status) {
+		case 200:
+			return null;
+		case 404:
+			// No account yet: ensureUserAccount creates it, bound to this subject
+			return null;
+		case 409:
+			console.warn("Account is bound to a different provider user:", { provider });
+			return `This account belongs to a different ${provider} user`;
+		case 503:
+			return WALLET_BEING_CREATED;
+		default:
+			console.error("Subject check failed:", { provider, status: response.status });
+			return `The account's owner could not be checked (status ${response.status}); try again`;
 	}
-	if (boundSubject !== String(subjectId)) {
-		console.warn("Account is bound to a different provider user:", { provider, entityId });
-		return `This account belongs to a different ${provider} user`;
-	}
-	return null;
 }
 
 /**
@@ -360,7 +425,8 @@ export async function checkSubjectBinding(
  * @param env Environment with necessary bindings
  * @param email User email
  * @param provider The login provider
- * @param subjectId The provider's permanent user ID; a newly created account is bound to it
+ * @param subjectId The provider's permanent user ID; a newly created account is bound to it, and an
+ *   account this call did not create must already be bound to it
  * @returns Promise resolving to account type
  */
 export async function ensureUserAccount(
@@ -369,51 +435,41 @@ export async function ensureUserAccount(
 	provider: string | undefined,
 	subjectId?: string,
 ): Promise<any> {
-	if (!email || email === "" || !env.VAULT_ENTITIES || !provider) {
+	if (!email || !provider) {
 		console.error("No email or no provider provided for account ensurance");
 		return null;
 	}
+	console.log(`Checking for an existing account (provider: ${provider})`);
 
-	if (!env) {
-		console.error("Environment not provided for account ensurance");
-		return null;
-	}
-	console.log(`Checking for an existing entity in VAULT_ENTITIES (provider: ${provider})`);
+	const account = await readAccount(env, provider, email);
+	let entityId: string | null = account?.entityId ?? null;
+	let created = false;
 
-	let entityId: string | null = null;
-	let providerEmail: string | null = null;
-	let providerEntity: string | null = null;
-	let roleId: string | null = null;
-	try {
-		providerEmail = `${provider}--${email}`;
-		entityId = await env.VAULT_ENTITIES.get(providerEmail);
-		providerEntity = `${provider}--${entityId}`;
-	} catch (error) {
-		console.error("Error getting entity ID from KV store:", error);
-	}
-
-	// If no entity exists, create one
-	if (!entityId) {
+	// If no account exists (or one is still being created), create it through vault-worker
+	if (!account) {
 		console.log(`Creating new entity (provider: ${provider})`);
-		const entityResult = await createNewEntity(env, email, provider);
-
-		if (!entityResult.success) {
-			console.error("Failed to create entity:", entityResult.error);
-		} else {
+		const entityResult = await createNewEntity(env, email, provider, subjectId);
+		if (entityResult.success) {
+			created = true;
 			entityId = entityResult.entityId || null;
-			providerEntity = `${provider}--${entityId}`;
 			console.log(`Created new entity with ID: ${entityId}`);
-			if (entityId && subjectId) {
-				// Bind the new account to the provider's permanent user ID (see checkSubjectBinding)
-				await env.VAULT_ENTITIES.put(
-					subjectBindingKey(provider, entityId),
-					String(subjectId),
-				);
-			}
-			await new Promise((resolve) => setTimeout(resolve, 500));
+		} else if (entityResult.busy) {
+			throw new Error(WALLET_BEING_CREATED);
+		} else if (!entityResult.exists) {
+			throw new Error(entityResult.error || "Failed to create the account");
+		}
+		// exists: another request created it first (checked below)
+	}
+
+	// An account this call did not create may have been created a moment ago, after the caller's own
+	// subject check, by a first use of another provider user with the same name. It must be this
+	// subject's before its key is touched.
+	if (!created && subjectId) {
+		const subjectProblem = await checkSubjectBinding(env, provider, email, subjectId);
+		if (subjectProblem) {
+			throw new Error(subjectProblem);
 		}
 	}
-	// Delay for half a second before proceeding
 
 	const publicKeyResult = await getPublicKey(env, email, provider);
 
@@ -427,28 +483,34 @@ export async function ensureUserAccount(
 			throw new Error(keypairResult.error || "Failed to create keypair in vault");
 		}
 	}
-	console.log("Account ensured:", { provider, entityId });
-	if (entityId) roleId = await env.VAULT_ENTITIES.get(providerEntity);
+	console.log("Account ensured:", { provider, entityId, created });
 	return "vault";
 }
 
+/** What creating an account through vault-worker gave */
+export interface EntityCreateResult extends EntityResponse {
+	/** The account already exists (409): created before, or just now by another request */
+	exists?: boolean;
+	/** Another request is creating the account right now (503): try again shortly */
+	busy?: boolean;
+}
+
 /**
- * Create a new entity in HashiCorp Vault with proper identity mapping
- * This function performs the following steps:
- * 1. Creates a new entity in Vault
- * 2. Gets the OIDC accessor
- * 3. Creates an alias mapping for the entity
- * 4. Creates a token for the entity
+ * Create a new account through vault-worker (`POST <provider>/v1/identity/entity`), which creates
+ * the Vault entity with its alias and OIDC role, and records the account in the account store
  *
  * @param env Environment with HCV_WORKER binding
- * @param email User email to use as entity name and for metadata
- * @returns Promise resolving to entity creation status and token
+ * @param email User email (for X, the username): the account name
+ * @param provider The login provider
+ * @param subject The provider's permanent user ID, bound to the new account by vault-worker
+ * @returns Promise resolving to entity creation status
  */
 export async function createNewEntity(
 	env: Env,
 	email: string,
 	provider: string,
-): Promise<EntityResponse> {
+	subject?: string,
+): Promise<EntityCreateResult> {
 	if (!env.HCV_WORKER || !email) {
 		console.error("Hashicorp Vault worker not configured or email not provided");
 		return {
@@ -459,7 +521,6 @@ export async function createNewEntity(
 
 	try {
 		console.log(`[VAULT_MANAGER] Creating new entity in vault (provider: ${provider})`);
-		// Step 1: Create the Entity
 		const createEntityResponse = await env.HCV_WORKER.fetch(
 			`${env.HCV_WORKER_URL}/${provider}/v1/identity/entity`,
 			{
@@ -467,13 +528,24 @@ export async function createNewEntity(
 				headers: {
 					"Content-Type": "application/json",
 				},
-				body: JSON.stringify({
-					name: email,
-					provider: provider,
-				}),
+				body: JSON.stringify(
+					subject
+						? { name: email, provider: provider, subject: String(subject) }
+						: { name: email, provider: provider },
+				),
 			},
 		);
 
+		if (createEntityResponse.status === 409) {
+			console.log("[VAULT_MANAGER] The account already exists:", { provider });
+			return { success: false, exists: true, error: "The account already exists" };
+		}
+		if (createEntityResponse.status === 503) {
+			console.warn("[VAULT_MANAGER] The account is being created by another request:", {
+				provider,
+			});
+			return { success: false, busy: true, error: await refusalText(createEntityResponse) };
+		}
 		if (!createEntityResponse.ok) {
 			const errorText = await createEntityResponse.text();
 			console.error("Failed to create entity in vault:", errorText);

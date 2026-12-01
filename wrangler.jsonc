@@ -59,15 +59,25 @@
 			"bucket_name": "plausibleai"
 		}
 	],
+	// The dOAuth stores, shared with doauth.org (client-worker, vault-worker) and
+	// algorand-remote-mcp-lite: OAUTH_DB holds clients, grants and access tokens (src/oauth-provider.ts);
+	// ACCOUNTS_DB holds the Vault account mappings and subject bindings, read only here
+	// (src/utils/vaultManager.ts; only doauth's client-worker and vault-worker write it). doauth applies
+	// their schemas. They replace the retired KV namespaces oauth-kv (OAUTH_KV) and vault-entities
+	// (VAULT_ENTITIES).
+	"d1_databases": [
+		{
+			"binding": "OAUTH_DB",
+			"database_name": "doauth-oauth",
+			"database_id": "c8a1cc31-d989-40a7-9c7f-7353a78b9b61"
+		},
+		{
+			"binding": "ACCOUNTS_DB",
+			"database_name": "doauth-accounts",
+			"database_id": "19bc307b-a909-4c70-9cf3-e918783c5dc5"
+		}
+	],
 	"kv_namespaces": [
-		{
-			"binding": "OAUTH_KV",
-			"id": "da4b082a50724566abe044b79b70ce7d"
-		},
-		{
-			"binding": "VAULT_ENTITIES",
-			"id": "eb58182f525a4260a51927f03d6b42a8"
-		},
 		{
 			"binding": "ARC90_KV",
 			"id": "90b157592d5b40dfae2c501a8d4f8291"

@@ -205,10 +205,9 @@ export interface OAuthProviderOptions {
   clientRedirectParams?: (props: any, request: AuthRequest) => Record<string, string | undefined>;
 
   /**
-   * Local modification (dOAuth): what the scheduled cleanup removes from a D1 token store (expired
+   * Local modification (dOAuth): what the scheduled cleanup removes from the token store (expired
    * tokens and codes always; unused clients by this policy, run-1 audit lead 9). It runs only when
-   * the Worker has a cron trigger and OAUTH_STORE is "d1"; on a KV store it does nothing. Unset
-   * means no cleanup. One server on a shared store is enough.
+   * the Worker has a cron trigger. Unset means no cleanup. One server on the shared store is enough.
    */
   storeCleanup?: StoreCleanupPolicy;
 
@@ -604,7 +603,7 @@ export interface Grant {
 }
 
 /**
- * Token record stored in KV
+ * Token record in the token store
  * Note: The actual token format is "{userId}:{grantId}:{random-secret}"
  * but we still only store the hash of the full token string.
  * This contains only access tokens; refresh tokens are stored within the grant records.
@@ -756,8 +755,8 @@ export class OAuthProvider {
   }
 
   /**
-   * Local modification (dOAuth): scheduled handler, called by a cron trigger. Cleans a D1 token
-   * store by the storeCleanup option; does nothing without that option or on a KV store.
+   * Local modification (dOAuth): scheduled handler, called by a cron trigger. Cleans the token
+   * store by the storeCleanup option; does nothing without that option.
    */
   scheduled(_controller: unknown, env: any, _ctx: ExecutionContext): Promise<void> {
     return this.#impl.scheduled(env);
@@ -1008,7 +1007,7 @@ class OAuthProviderImpl {
   }
 
   /**
-   * Local modification (dOAuth): the scheduled cleanup of a D1 token store (see storeCleanup)
+   * Local modification (dOAuth): the scheduled cleanup of the token store (see storeCleanup)
    * @param env - Cloudflare Worker environment variables
    */
   async scheduled(env: any): Promise<void> {
@@ -1018,7 +1017,7 @@ class OAuthProviderImpl {
       return;
     }
     const removed = await cleanOAuthStore(env, { ...policy, grantsIssuedBefore: this.options.grantsIssuedBefore });
-    console.log('[OAUTH_PROVIDER] Scheduled cleanup:', removed ?? 'KV store, nothing to do');
+    console.log('[OAUTH_PROVIDER] Scheduled cleanup:', removed);
   }
 
   /**
@@ -1539,9 +1538,9 @@ class OAuthProviderImpl {
     };
 
     // Update the grant with the refresh token hash and no TTL, and save the access token with its TTL
-    // (the potentially callback-provided one). Local modification (dOAuth): a D1 store does both only
+    // (the potentially callback-provided one). Local modification (dOAuth): the store does both only
     // while the grant still holds this code, so a code is redeemed once even by concurrent requests
-    // (RFC 6749 §4.1.2); a KV store always writes.
+    // (RFC 6749 §4.1.2).
     if (!(await store.exchangeCode(grantData, codeHash, accessTokenData, accessTokenTTL))) {
       console.warn('[OAUTH_PROVIDER] Authorization code was redeemed by another request:', { userId: shortUserId(userId), grantId });
       // The other request used this same code: a second use, so revoke what the first one got
@@ -1594,11 +1593,11 @@ class OAuthProviderImpl {
    */
   private async handleRefreshTokenGrant(body: any, clientInfo: ClientInfo, env: any): Promise<Response> {
     console.log('[OAUTH_PROVIDER] Handling refresh_token grant');
-    // Local modification (dOAuth, run-1 audit lead 5): a D1 store writes the rotated grant back
+    // Local modification (dOAuth, run-1 audit lead 5): the store writes the rotated grant back
     // only if no other request changed it since this one read it. If one did, read it again: a
     // grant revoked in between (logout) is gone, so the refresh fails instead of bringing it back;
     // a concurrent refresh with the same token has left this token as the previous one, which
-    // still works. A KV store always writes, so there is one attempt.
+    // still works.
     for (let attempt = 1; attempt <= MAX_REFRESH_ATTEMPTS; attempt++) {
       const response = await this.refreshTokenGrantAttempt(body, clientInfo, env);
       if (response !== GRANT_CHANGED) return response;
@@ -1961,9 +1960,8 @@ class OAuthProviderImpl {
       return this.createErrorResponse('invalid_request', 'Method not allowed', 405);
     }
 
-    // Local modification: registration is open (RFC 7591) and every client is stored (on a KV store
-    // for good; a D1 store's scheduled cleanup removes unused ones), so limit how often one address
-    // may register. The Workers rate limiter counts per location.
+    // Local modification: registration is open (RFC 7591) and every client is stored (the scheduled
+    // cleanup removes unused ones only later), so limit how often one address may register. The Workers rate limiter counts per location.
     if (env.REGISTER_RATE_LIMITER) {
       const key = request.headers.get('CF-Connecting-IP') || 'unknown';
       const { success } = await env.REGISTER_RATE_LIMITER.limit({ key });
@@ -2187,7 +2185,7 @@ class OAuthProviderImpl {
     }
     console.log('[OAUTH_PROVIDER] Access token data found:', { userId: shortUserId(userId), grantId, expiresAt: tokenData.expiresAt });
 
-    // Check if token is expired (should be auto-deleted by KV TTL, but double-check)
+    // Check if token is expired (the scheduled cleanup deletes expired tokens only daily)
     const now = Math.floor(Date.now() / 1000);
     if (tokenData.expiresAt < now) {
       return this.createErrorResponse('invalid_token', 'Access token expired', 401, {
@@ -2243,7 +2241,7 @@ class OAuthProviderImpl {
   }
 
   /**
-   * Fetches client information from KV storage
+   * Fetches client information from the token store
    * This method is not private because `OAuthHelpers` needs to call it. Note that since
    * `OAuthProviderImpl` is not exposed outside this module, this is still effectively
    * module-private.
@@ -2603,25 +2601,20 @@ async function unwrapKeyWithToken(tokenStr: string, wrappedKeyBase64: string): P
 
 // Token store (local modification, dOAuth, roadmap Phase 2)
 //
-// Clients, grants and access tokens live in one of two stores, chosen per Worker by the variable
-// OAUTH_STORE:
-// - "kv", or unset: Workers KV, binding OAUTH_KV, keys `client:<id>`, `grant:<userId>:<grantId>`
-//   and `token:<userId>:<grantId>:<tokenId>`. This is the behaviour of every dOAuth server before
-//   the move, unchanged.
-// - "d1": a D1 database, binding OAUTH_DB, schema in doauth's client-worker/migrations/. Writes that
-//   depend on what was read are conditional, so a code is redeemed once, and a refresh that races a
-//   logout cannot bring the grant back; an access token is found only while its grant exists (run-1
-//   audit lead 5). Unused clients are removed by the scheduled cleanup (run-1 audit lead 9).
-// A binding alone never selects D1, and an unknown setting, or "d1" without the binding, throws
-// instead of falling back. Every server on a shared store must use the same setting.
+// Clients, grants and access tokens live in a D1 database, binding OAUTH_DB, schema in doauth's
+// client-worker/migrations/. Every server on the shared store binds the same database. (Before the
+// cutover they lived in Workers KV, binding OAUTH_KV; that store is retired and its code removed.)
+// Writes that depend on what was read are conditional, so a code is redeemed once, and a refresh that
+// races a logout cannot bring the grant back; an access token is found only while its grant exists
+// (run-1 audit lead 5). Unused clients are removed by the scheduled cleanup (run-1 audit lead 9).
 
 /** Unique result of a refresh attempt whose conditional write found the grant changed */
 const GRANT_CHANGED: unique symbol = Symbol('grant changed');
 
-/** Attempts at a refresh before giving up; more than one is needed only on a D1 store, under contention */
+/** Attempts at a refresh before giving up; more than one is needed only under contention */
 const MAX_REFRESH_ATTEMPTS = 3;
 
-/** KV's largest list page, and the default page size of both stores */
+/** The largest list page, and the default page size (Workers KV's limit, kept for the API) */
 const MAX_LIST_LIMIT = 1000;
 
 /** A client's last use is written at most once an hour, so a refresh rarely costs an extra row write */
@@ -2633,9 +2626,8 @@ interface RefreshState {
   previousRefreshTokenId?: string;
 }
 
-/** The token store's operations, the same for both backends */
+/** The token store's operations */
 interface OAuthStore {
-  readonly kind: 'kv' | 'd1';
   getClient(clientId: string): Promise<ClientInfo | null>;
   /** Creates or replaces a client record */
   putClient(client: ClientInfo): Promise<void>;
@@ -2647,140 +2639,26 @@ interface OAuthStore {
   createGrant(grant: Grant, ttlSeconds?: number): Promise<void>;
   /**
    * Code exchange: replaces the grant (now without its code, with its first refresh token) and
-   * stores the access token. D1: only while the grant still holds the code `codeId`.
+   * stores the access token, only while the grant still holds the code `codeId`.
    * @returns false when the code was redeemed by another request in the meantime, or the grant is gone
    */
   exchangeCode(grant: Grant, codeId: string, token: Token, tokenTtl: number): Promise<boolean>;
   /**
-   * Refresh: replaces the grant (rotated refresh tokens) and stores the access token. D1: only while
+   * Refresh: replaces the grant (rotated refresh tokens) and stores the access token, only while
    * the grant's refresh token state is still `expected`, as read.
    * @returns false when another request changed or deleted the grant in the meantime
    */
   rotateRefresh(grant: Grant, expected: RefreshState, token: Token, tokenTtl: number): Promise<boolean>;
-  /** Deletes the grant record (D1: its access tokens go with it) */
+  /** Deletes the grant record (its access tokens go with it) */
   deleteGrant(userId: string, grantId: string): Promise<void>;
   /** Deletes the grant and all its access tokens */
   revokeGrant(userId: string, grantId: string): Promise<void>;
   listUserGrants(userId: string, options?: ListOptions): Promise<ListResult<Grant>>;
   /** Stores an access token (implicit flow) */
   putToken(token: Token, ttlSeconds: number): Promise<void>;
-  /** The access token record, or null. D1: only while its grant exists */
+  /** The access token record, or null; only while its grant exists */
   getToken(userId: string, grantId: string, tokenId: string): Promise<Token | null>;
   deleteToken(userId: string, grantId: string, tokenId: string): Promise<void>;
-}
-
-/** Workers KV: the store as it has always been, operation for operation */
-class KvOAuthStore implements OAuthStore {
-  readonly kind = 'kv' as const;
-
-  constructor(private kv: any) {}
-
-  getClient(clientId: string): Promise<ClientInfo | null> {
-    return this.kv.get(`client:${clientId}`, { type: 'json' });
-  }
-
-  async putClient(client: ClientInfo): Promise<void> {
-    await this.kv.put(`client:${client.clientId}`, JSON.stringify(client));
-  }
-
-  async deleteClient(clientId: string): Promise<void> {
-    await this.kv.delete(`client:${clientId}`);
-  }
-
-  async listClients(options?: ListOptions): Promise<ListResult<ClientInfo>> {
-    const response = await this.kv.list(kvListOptions('client:', options));
-    // Fetch all clients in parallel
-    const clients: ClientInfo[] = [];
-    await Promise.all(
-      response.keys.map(async (key: { name: string }) => {
-        const client = await this.getClient(key.name.substring('client:'.length));
-        if (client) clients.push(client);
-      })
-    );
-    return { items: clients, cursor: response.list_complete ? undefined : response.cursor };
-  }
-
-  getGrant(userId: string, grantId: string): Promise<Grant | null> {
-    return this.kv.get(`grant:${userId}:${grantId}`, { type: 'json' });
-  }
-
-  async createGrant(grant: Grant, ttlSeconds?: number): Promise<void> {
-    const key = `grant:${grant.userId}:${grant.id}`;
-    if (ttlSeconds === undefined) {
-      await this.kv.put(key, JSON.stringify(grant));
-    } else {
-      await this.kv.put(key, JSON.stringify(grant), { expirationTtl: ttlSeconds });
-    }
-  }
-
-  async exchangeCode(grant: Grant, _codeId: string, token: Token, tokenTtl: number): Promise<boolean> {
-    // KV can't write conditionally: the grant is replaced whatever happened since it was read
-    await this.kv.put(`grant:${grant.userId}:${grant.id}`, JSON.stringify(grant));
-    await this.putToken(token, tokenTtl);
-    return true;
-  }
-
-  async rotateRefresh(grant: Grant, _expected: RefreshState, token: Token, tokenTtl: number): Promise<boolean> {
-    // KV can't write conditionally: the grant is replaced whatever happened since it was read
-    await this.kv.put(`grant:${grant.userId}:${grant.id}`, JSON.stringify(grant));
-    await this.putToken(token, tokenTtl);
-    return true;
-  }
-
-  async deleteGrant(userId: string, grantId: string): Promise<void> {
-    await this.kv.delete(`grant:${userId}:${grantId}`);
-  }
-
-  async revokeGrant(userId: string, grantId: string): Promise<void> {
-    // Delete all access tokens of this grant, page by page (there may be more than 1000)
-    let cursor: string | undefined;
-    for (;;) {
-      const result = await this.kv.list({ prefix: `token:${userId}:${grantId}:`, ...(cursor ? { cursor } : {}) });
-      if (result.keys.length > 0) {
-        await Promise.all(result.keys.map((key: { name: string }) => this.kv.delete(key.name)));
-      }
-      if (result.list_complete) break;
-      cursor = result.cursor;
-    }
-    // After all tokens are deleted, delete the grant itself
-    await this.kv.delete(`grant:${userId}:${grantId}`);
-  }
-
-  async listUserGrants(userId: string, options?: ListOptions): Promise<ListResult<Grant>> {
-    const response = await this.kv.list(kvListOptions(`grant:${userId}:`, options));
-    // Fetch all grants in parallel
-    const grants: Grant[] = [];
-    await Promise.all(
-      response.keys.map(async (key: { name: string }) => {
-        const grant: Grant | null = await this.kv.get(key.name, { type: 'json' });
-        if (grant) grants.push(grant);
-      })
-    );
-    return { items: grants, cursor: response.list_complete ? undefined : response.cursor };
-  }
-
-  async putToken(token: Token, ttlSeconds: number): Promise<void> {
-    await this.kv.put(`token:${token.userId}:${token.grantId}:${token.id}`, JSON.stringify(token), {
-      expirationTtl: ttlSeconds,
-    });
-  }
-
-  getToken(userId: string, grantId: string, tokenId: string): Promise<Token | null> {
-    return this.kv.get(`token:${userId}:${grantId}:${tokenId}`, { type: 'json' });
-  }
-
-  async deleteToken(userId: string, grantId: string, tokenId: string): Promise<void> {
-    await this.kv.delete(`token:${userId}:${grantId}:${tokenId}`);
-  }
-}
-
-/** KV list() options for a prefix, with the caller's limit and cursor when given */
-function kvListOptions(prefix: string, options?: ListOptions): { prefix: string; limit?: number; cursor?: string } {
-  return {
-    prefix,
-    ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-    ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
-  };
 }
 
 /** Unix time in seconds */
@@ -2794,8 +2672,6 @@ function nowSeconds(): number {
  * transaction: all its statements apply, or none.
  */
 class D1OAuthStore implements OAuthStore {
-  readonly kind = 'd1' as const;
-
   constructor(private db: any) {}
 
   async getClient(clientId: string): Promise<ClientInfo | null> {
@@ -2996,29 +2872,25 @@ class D1OAuthStore implements OAuthStore {
   }
 }
 
-/** A list page's size: the caller's limit, capped as KV caps it */
+/** A list page's size: the caller's limit, capped at MAX_LIST_LIMIT */
 function listLimit(options?: ListOptions): number {
   const limit = options?.limit ?? MAX_LIST_LIMIT;
   return Math.max(1, Math.min(limit, MAX_LIST_LIMIT));
 }
 
-/**
- * The token store this Worker is set to use: OAUTH_STORE "d1" (binding OAUTH_DB), or "kv" or unset
- * (binding OAUTH_KV). Throws on any other setting, and on "d1" without the binding, rather than
- * fall back to another store.
- */
+/** The token store's database, the OAUTH_DB binding. Throws when it is missing, rather than run without a store */
+function oauthDb(env: any): any {
+  if (!env.OAUTH_DB) throw new Error('The OAUTH_DB binding is missing');
+  return env.OAUTH_DB;
+}
+
+/** The token store */
 function oauthStore(env: any): OAuthStore {
-  const setting = env.OAUTH_STORE ?? 'kv';
-  if (setting === 'kv') return new KvOAuthStore(env.OAUTH_KV);
-  if (setting === 'd1') {
-    if (!env.OAUTH_DB) throw new Error('OAUTH_STORE is "d1" but the OAUTH_DB binding is missing');
-    return new D1OAuthStore(env.OAUTH_DB);
-  }
-  throw new Error('OAUTH_STORE must be "kv" or "d1"');
+  return new D1OAuthStore(oauthDb(env));
 }
 
 /**
- * Local modification (dOAuth): what the scheduled cleanup removes from a D1 token store, besides
+ * Local modification (dOAuth): what the scheduled cleanup removes from the token store, besides
  * expired access tokens and codes (run-1 audit lead 9). A client is removed only when no grant
  * refers to it and it is not pinned. RFC 7591 §5 lets a server "expire registrations for existing
  * clients meeting certain criteria", to avoid "the resulting proliferation of dead client
@@ -3040,20 +2912,17 @@ export interface StoreCleanupResult {
 }
 
 /**
- * Local modification (dOAuth): cleans a D1 token store in one transaction: expired access tokens,
+ * Local modification (dOAuth): cleans the token store in one transaction: expired access tokens,
  * expired unexchanged codes (their grants), grants older than `grantsIssuedBefore` (refresh refuses
- * them anyway), then unused clients by `policy`. On a KV store it does nothing and returns null:
- * KV expires tokens and codes by itself, and keeps clients.
+ * them anyway), then unused clients by `policy`.
  * @param env - Cloudflare Worker environment variables
  * @param policy - The cleanup policy, the grant cutoff (Unix seconds) and, for tests, the time
  */
 export async function cleanOAuthStore(
   env: any,
   policy: StoreCleanupPolicy & { grantsIssuedBefore?: number; now?: number }
-): Promise<StoreCleanupResult | null> {
-  const store = oauthStore(env);
-  if (store.kind !== 'd1') return null;
-  const db = env.OAUTH_DB;
+): Promise<StoreCleanupResult> {
+  const db = oauthDb(env);
   const now = policy.now ?? nowSeconds();
   const day = 24 * 60 * 60;
   const [tokens, codes, beforeCutoff, clients] = await db.batch([
@@ -3563,8 +3432,8 @@ class OAuthHelpersImpl implements OAuthHelpers {
 /**
  * Local modification (dOAuth): grant listing and revocation outside a request, for code that has an
  * env but no OAuthProvider instance (algorand-remote-mcp's wallet_logout tool). Neither method uses
- * the provider instance. The store follows OAUTH_STORE, as in requests.
- * @param env - Cloudflare Worker environment variables (needs OAUTH_KV, or OAUTH_DB with OAUTH_STORE "d1")
+ * the provider instance.
+ * @param env - Cloudflare Worker environment variables (needs the OAUTH_DB binding)
  */
 export function grantHelpers(env: any): Pick<OAuthHelpers, 'listUserGrants' | 'revokeGrant'> {
   const helpers = new OAuthHelpersImpl(env, undefined as unknown as OAuthProviderImpl);

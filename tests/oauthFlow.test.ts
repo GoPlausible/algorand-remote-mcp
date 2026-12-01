@@ -15,6 +15,7 @@ import {
 	installUpstream,
 	loginForCode,
 	makeEnv,
+	oauthRecords,
 	providerOptions,
 	registerClient,
 	s256,
@@ -411,7 +412,7 @@ describe("H2: the provider picker", () => {
 
 	it("links only http(s) client pages: a stored javascript: URL is not rendered", async () => {
 		// A client stored before registration checked its URLs
-		await env.OAUTH_KV.put(
+		oauthRecords(env).set(
 			"client:old-client",
 			JSON.stringify({
 				clientId: "old-client",
@@ -463,7 +464,7 @@ describe("H2: the provider picker", () => {
 			["old-http", "http://client.example/cb"],
 			["old-app", "exp://192.168.1.20:8081/--/oauth"],
 		]) {
-			env.OAUTH_KV.m.set(
+			oauthRecords(env).set(
 				`client:${id}`,
 				JSON.stringify({
 					clientId: id,
@@ -483,7 +484,7 @@ describe("H2: the provider picker", () => {
 	});
 
 	it("lets a native app use any port on its registered loopback redirect", async () => {
-		env.OAUTH_KV.m.set(
+		oauthRecords(env).set(
 			"client:native",
 			JSON.stringify({
 				clientId: "native",

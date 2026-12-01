@@ -11,6 +11,7 @@ import {
 	loginForCode,
 	loginForTokens,
 	makeEnv,
+	oauthRecords,
 	providerOptions,
 	register,
 	registerClient,
@@ -70,7 +71,9 @@ describe("M3: client registration", () => {
 			expect(res.status, uri).toBe(400);
 			expect(await error(res), uri).toBe("invalid_redirect_uri");
 		}
-		expect([...env.OAUTH_KV.m.keys()].filter((k) => k.startsWith("client:"))).toHaveLength(0);
+		expect([...oauthRecords(env).keys()].filter((k) => k.startsWith("client:"))).toHaveLength(
+			0,
+		);
 	});
 
 	it("refuses app schemes and user information with invalid_redirect_uri", async () => {
@@ -84,7 +87,9 @@ describe("M3: client registration", () => {
 			expect(res.status, uri).toBe(400);
 			expect(await error(res), uri).toBe("invalid_redirect_uri");
 		}
-		expect([...env.OAUTH_KV.m.keys()].filter((k) => k.startsWith("client:"))).toHaveLength(0);
+		expect([...oauthRecords(env).keys()].filter((k) => k.startsWith("client:"))).toHaveLength(
+			0,
+		);
 	});
 
 	// RFC 7591 §3.2.1: the server may replace requested metadata. The protocol drops a refused URI,
@@ -103,7 +108,7 @@ describe("M3: client registration", () => {
 			"http://localhost:8787/callback",
 		];
 		expect(body.redirect_uris).toEqual(kept);
-		expect(JSON.parse(env.OAUTH_KV.m.get(`client:${body.client_id}`)).redirectUris).toEqual(
+		expect(JSON.parse(oauthRecords(env).get(`client:${body.client_id}`)).redirectUris).toEqual(
 			kept,
 		);
 	});
@@ -155,9 +160,9 @@ describe("D1: PKCE with S256 at /token", () => {
 		const code = await loginForCode(provider, env, clientId);
 		const [userId, grantId] = code.split(":");
 		const key = `grant:${userId}:${grantId}`;
-		const grant = JSON.parse(env.OAUTH_KV.m.get(key));
+		const grant = JSON.parse(oauthRecords(env).get(key));
 		edit(grant);
-		env.OAUTH_KV.m.set(key, JSON.stringify(grant));
+		oauthRecords(env).set(key, JSON.stringify(grant));
 		return code;
 	}
 
@@ -211,10 +216,10 @@ describe("H1: grants issued before the cutoff", () => {
 		const tokens = await loginForTokens(withCutoff, env, clientId);
 		const [userId, grantId] = tokens.refresh_token.split(":");
 		const key = `grant:${userId}:${grantId}`;
-		const grant = JSON.parse(env.OAUTH_KV.m.get(key));
+		const grant = JSON.parse(oauthRecords(env).get(key));
 		if (createdAt === undefined) grant.createdAt = undefined;
 		else grant.createdAt = createdAt;
-		env.OAUTH_KV.m.set(key, JSON.stringify(grant));
+		oauthRecords(env).set(key, JSON.stringify(grant));
 		return { clientId, key, refresh: tokens.refresh_token };
 	}
 
@@ -234,14 +239,14 @@ describe("H1: grants issued before the cutoff", () => {
 		const res = await refresh(s.clientId, s.refresh);
 		expect(res.status).toBe(400);
 		expect(((await res.json()) as { error: string }).error).toBe("invalid_grant");
-		expect(env.OAUTH_KV.m.has(s.key)).toBe(false);
+		expect(oauthRecords(env).has(s.key)).toBe(false);
 		expect((await refresh(s.clientId, s.refresh)).status).toBe(400);
 	});
 
 	it("counts a grant without createdAt as older than the cutoff", async () => {
 		const s = await session(undefined);
 		expect((await refresh(s.clientId, s.refresh)).status).toBe(400);
-		expect(env.OAUTH_KV.m.has(s.key)).toBe(false);
+		expect(oauthRecords(env).has(s.key)).toBe(false);
 	});
 
 	it("refreshes a grant created at or after the cutoff", async () => {
@@ -311,14 +316,14 @@ describe("C3: completeAuthorization re-checks the request", () => {
 		const res = await complete({ clientId, redirectUri: "https://evil.example/cb" });
 		expect(res.status).toBe(500);
 		expect(await res.text()).toMatch(/not registered/);
-		expect([...env.OAUTH_KV.m.keys()].some((k) => k.startsWith("grant:"))).toBe(false);
+		expect([...oauthRecords(env).keys()].some((k) => k.startsWith("grant:"))).toBe(false);
 	});
 
 	it("refuses the implicit flow while allowImplicitFlow is off", async () => {
 		const clientId = await registerClient(probe, env);
 		const res = await complete({ clientId, redirectUri: REDIRECT, responseType: "token" });
 		expect(await res.text()).toMatch(/unsupported response type/);
-		expect([...env.OAUTH_KV.m.keys()].some((k) => k.startsWith("token:"))).toBe(false);
+		expect([...oauthRecords(env).keys()].some((k) => k.startsWith("token:"))).toBe(false);
 	});
 
 	it("refuses a response type the client did not register", async () => {
@@ -347,7 +352,7 @@ describe("C4: /logout", () => {
 		const tokens = await loginForTokens(provider, env, clientId);
 		const userId = "google-user-1";
 		const seed = (key: string, grant: Record<string, unknown>) =>
-			env.OAUTH_KV.m.set(
+			oauthRecords(env).set(
 				key,
 				JSON.stringify({ scope: [], createdAt: 1, encryptedProps: "", ...grant }),
 			);
@@ -370,13 +375,21 @@ describe("C4: /logout", () => {
 			metadata: { provider: "google" },
 		});
 		seed(`grant:${userId}:no-provider`, { id: "no-provider", clientId, userId, metadata: {} });
-		env.OAUTH_KV.m.set(`token:${userId}:no-provider:t1`, "{}");
+		oauthRecords(env).set(
+			`token:${userId}:no-provider:t1`,
+			JSON.stringify({
+				id: "t1",
+				grantId: "no-provider",
+				userId,
+				expiresAt: Math.floor(Date.now() / 1000) + 3600,
+			}),
+		);
 		return { clientId, tokens, userId };
 	}
 
 	it("refuses a request without a bearer token, and deletes nothing", async () => {
 		const { clientId, userId } = await setup();
-		const before = [...env.OAUTH_KV.m.keys()].sort();
+		const before = [...oauthRecords(env).keys()].sort();
 		for (const method of ["GET", "POST"]) {
 			const res = await logout(
 				{},
@@ -386,7 +399,7 @@ describe("C4: /logout", () => {
 			expect(res.status).toBe(401);
 			expect(res.headers.get("WWW-Authenticate")).toContain("invalid_token");
 		}
-		expect([...env.OAUTH_KV.m.keys()].sort()).toEqual(before);
+		expect([...oauthRecords(env).keys()].sort()).toEqual(before);
 	});
 
 	it("refuses an unknown, malformed or expired token", async () => {
@@ -394,12 +407,12 @@ describe("C4: /logout", () => {
 		expect((await logout({ Authorization: "Bearer a:b:c" })).status).toBe(401);
 		expect((await logout({ Authorization: "Bearer not-a-token" })).status).toBe(401);
 
-		const tokenKey = [...env.OAUTH_KV.m.keys()].find(
+		const tokenKey = [...oauthRecords(env).keys()].find(
 			(k: string) => k.startsWith("token:google-user-1:") && !k.includes("no-provider"),
 		) as string;
-		const record = JSON.parse(env.OAUTH_KV.m.get(tokenKey));
+		const record = JSON.parse(oauthRecords(env).get(tokenKey));
 		record.expiresAt = Math.floor(Date.now() / 1000) - 1;
-		env.OAUTH_KV.m.set(tokenKey, JSON.stringify(record));
+		oauthRecords(env).set(tokenKey, JSON.stringify(record));
 		expect((await logout({ Authorization: `Bearer ${tokens.access_token}` })).status).toBe(401);
 	});
 
@@ -413,7 +426,7 @@ describe("C4: /logout", () => {
 		// One Set-Cookie header per cookie (L2)
 		expect(res.headers.getSetCookie()).toHaveLength(2);
 
-		const keys = [...env.OAUTH_KV.m.keys()] as string[];
+		const keys = [...oauthRecords(env).keys()] as string[];
 		expect(keys).not.toContain(`grant:${userId}:${ownGrantId}`);
 		expect(keys.some((k) => k.startsWith(`token:${userId}:${ownGrantId}:`))).toBe(false);
 		expect(keys).not.toContain(`grant:${userId}:no-provider`);

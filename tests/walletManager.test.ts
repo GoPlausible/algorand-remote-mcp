@@ -5,7 +5,6 @@ import {
 	base64PublicKeyFromAddress,
 	createAlgoClient,
 	getAccountFromMnemonic,
-	providerKey,
 } from "../src/tools/walletManager";
 
 /**
@@ -79,31 +78,6 @@ describe("Wallet Manager", () => {
 			const account = algosdk.generateAccount();
 			const addr = account.addr.toString();
 			expect(addressFromBase64PublicKey(base64PublicKeyFromAddress(addr))).toBe(addr);
-		});
-	});
-
-	describe("Provider email key construction", () => {
-		it("should create providerEmail key", () => {
-			const provider = "google";
-			const email = "user@example.com";
-			const providerEmail = providerKey(provider, email);
-			expect(providerEmail).toBe("google--user@example.com");
-		});
-
-		it("should create providerEntity key", () => {
-			const provider = "google";
-			const entityId = "entity-123";
-			const providerEntity = providerKey(provider, entityId);
-			expect(providerEntity).toBe("google--entity-123");
-		});
-
-		it("should handle twitter provider", () => {
-			const providerEmail = providerKey("twitter", "@user");
-			expect(providerEmail).toBe("twitter--@user");
-		});
-
-		it("should stringify a missing entity ID as null", () => {
-			expect(providerKey("google", null)).toBe("google--null");
 		});
 	});
 

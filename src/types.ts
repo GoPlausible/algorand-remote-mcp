@@ -407,7 +407,17 @@ export interface Env {
 	 * Hashicorp Vault Worker binding for secure secret storage
 	 */
 	HCV_WORKER?: any;
-	VAULT_ENTITIES?: any;
+	/**
+	 * The dOAuth token store (clients, grants, access tokens): D1 database `doauth-oauth`, shared with
+	 * doauth.org and algorand-remote-mcp-lite; used by src/oauth-provider.ts
+	 */
+	OAUTH_DB: D1Database;
+	/**
+	 * The dOAuth account store (account mappings and subject bindings): D1 database `doauth-accounts`,
+	 * shared with doauth.org. Read only here (src/utils/vaultManager.ts readAccount); doauth's
+	 * client-worker and vault-worker write it
+	 */
+	ACCOUNTS_DB: D1Database;
 	A2A_AP2_STORE?: KVNamespace;
 	/**
 	 * Durable Object namespace for the AlgorandRemoteMCP class
@@ -502,7 +512,6 @@ export interface Env {
 
 	VERIFIED_ASSETS?: KVNamespace;
 	ARC90_KV?: KVNamespace;
-	OAUTH_KV?: KVNamespace;
 	HCV_WORKER_URL?: string; // Hashicorp Vault Worker binding for secure secret storage
 
 	VAULT_OIDC_ACCESSOR: string; // Hashicorp vault OIDC accessors

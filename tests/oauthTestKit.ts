@@ -1,9 +1,11 @@
 /**
- * Test kit for the OAuth flow: in-memory Workers KV, a PENDING_LOGINS namespace backed by the real
- * PendingLogins class, a fake rate limiter, a fake upstream world (Google, GitHub, LinkedIn, X),
- * and a request helper with a per-browser cookie jar. Nothing here touches the network: an
- * unexpected fetch throws.
+ * Test kit for the OAuth flow: in-memory D1 databases for the dOAuth stores (Node's built-in
+ * node:sqlite with the real schemas), a PENDING_LOGINS namespace backed by the real PendingLogins
+ * class, a fake rate limiter, a fake upstream world (Google, GitHub, LinkedIn, X), and a request
+ * helper with a per-browser cookie jar. Nothing here touches the network: an unexpected fetch throws.
  */
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { vi } from "vitest";
 import { OauthHandler } from "../src/oauth-handler";
 import type OAuthProvider from "../src/oauth-provider";
@@ -14,41 +16,207 @@ export const BASE = "https://algorandmcp.goplausible.xyz";
 export const REDIRECT = "https://client.example/cb";
 export const VERIFIER = `${"v".repeat(43)}-verifier-for-pkce-tests-0123456789`;
 
-/** In-memory Workers KV with small pages and a key cursor, so pagination code paths run */
-export function memoryKV(pageSize = 2) {
-	const m = new Map<string, string>();
-	return {
-		m,
-		async get(key: string, opts?: unknown) {
-			const value = m.get(key);
-			if (value === undefined) return null;
-			const type = typeof opts === "string" ? opts : (opts as { type?: string })?.type;
-			return type === "json" ? JSON.parse(value) : value;
-		},
-		async put(key: string, value: string) {
-			m.set(key, String(value));
-		},
-		async delete(key: string) {
-			m.delete(key);
-		},
-		async list({
-			prefix = "",
-			cursor,
-			limit,
-		}: { prefix?: string; cursor?: string; limit?: number } = {}) {
-			const all = [...m.keys()]
-				.filter((k) => k.startsWith(prefix) && (!cursor || k > cursor))
-				.sort();
-			const size = Math.min(limit ?? pageSize, pageSize);
-			const keys = all.slice(0, size).map((name) => ({ name }));
-			const done = all.length <= size;
+/**
+ * The schemas of the shared stores, synced from doauth (scripts/sync-oauth-provider.mjs) with a
+ * .sha256 beside each: the token store's (client-worker/migrations/) and the account store's
+ * (vault-worker/migrations/)
+ */
+export const OAUTH_SCHEMA = new URL("./fixtures/0001_oauth_store.sql", import.meta.url);
+export const ACCOUNTS_SCHEMA = new URL("./fixtures/0001_accounts_store.sql", import.meta.url);
+
+/** One statement as a D1 binding returns it from prepare(), with its bound values */
+export interface FakeStatement {
+	sql: string;
+	params: unknown[];
+	bind(...values: unknown[]): FakeStatement;
+	first(column?: string): Promise<any>;
+	all(): Promise<{ success: true; results: any[]; meta: Record<string, number> }>;
+	run(): Promise<{ success: true; results: any[]; meta: Record<string, number> }>;
+	raw(): Promise<unknown[][]>;
+}
+
+/**
+ * An in-memory D1 database on node:sqlite, loaded with a real schema. The binding's API as the code
+ * uses it: prepare().bind().first()/all()/run()/raw(), and batch(), which runs its statements in one
+ * transaction and rolls all of them back if one fails, as D1 does. Binding undefined throws, as D1
+ * does; foreign keys are enforced, as in D1. `db` is the database itself, for tests to inspect or
+ * change directly, and `statements` lists the SQL of every statement prepared through the binding.
+ */
+export function makeD1(schema: URL = OAUTH_SCHEMA) {
+	const db = new DatabaseSync(":memory:");
+	db.exec("PRAGMA foreign_keys = ON");
+	db.exec(readFileSync(schema, "utf8"));
+	const statements: string[] = [];
+
+	function execute(sql: string, params: unknown[]) {
+		if (params.some((p) => p === undefined)) {
+			throw new Error("D1_TYPE_ERROR: Type 'undefined' not supported for value 'undefined'");
+		}
+		const prepared = db.prepare(sql);
+		const values = params as any[];
+		if (prepared.columns().length > 0) {
+			const rows = prepared.all(...values).map((row) => ({ ...row }));
 			return {
-				keys,
-				list_complete: done,
-				cursor: done ? undefined : keys[keys.length - 1].name,
+				success: true as const,
+				results: rows,
+				meta: { changes: 0, rows_read: rows.length },
 			};
+		}
+		const info = prepared.run(...values);
+		return {
+			success: true as const,
+			results: [] as any[],
+			meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) },
+		};
+	}
+
+	function statement(sql: string, params: unknown[] = []): FakeStatement {
+		return {
+			sql,
+			params,
+			bind: (...values: unknown[]) => statement(sql, values),
+			async first(column?: string) {
+				const row = execute(sql, params).results[0];
+				if (row === undefined) return null;
+				return column ? row[column] : row;
+			},
+			all: async () => execute(sql, params),
+			run: async () => execute(sql, params),
+			raw: async () => execute(sql, params).results.map((row) => Object.values(row)),
+		};
+	}
+
+	return {
+		db,
+		statements,
+		prepare(sql: string) {
+			statements.push(sql);
+			return statement(sql);
+		},
+		async batch(list: FakeStatement[]) {
+			db.exec("BEGIN");
+			try {
+				const results = list.map((s) => execute(s.sql, s.params));
+				db.exec("COMMIT");
+				return results;
+			} catch (error) {
+				db.exec("ROLLBACK");
+				throw error;
+			}
+		},
+		async exec(sql: string) {
+			db.exec(sql);
+			return { count: 0, duration: 0 };
 		},
 	};
+}
+
+export type FakeD1 = ReturnType<typeof makeD1>;
+
+/** An in-memory `doauth-accounts` database, with the account store's schema */
+export function makeAccountsD1() {
+	return makeD1(ACCOUNTS_SCHEMA);
+}
+
+/**
+ * The token store's records as KV-style entries (the retired namespace's key scheme, which tests
+ * find handy): `client:<id>`, `grant:<userId>:<grantId>` and `token:<userId>:<grantId>:<tokenId>`,
+ * each mapped to its JSON record. A Map-like view (keys, entries, get, has, set, delete, size,
+ * iteration) of OAUTH_DB; set and delete write through.
+ */
+export function oauthRecords(env: { OAUTH_DB: FakeD1 }) {
+	const { db } = env.OAUTH_DB;
+	const all = (): [string, string][] => [
+		...db
+			.prepare("SELECT client_id, record FROM oauth_clients")
+			.all()
+			.map((r: any): [string, string] => [`client:${r.client_id}`, r.record]),
+		...db
+			.prepare("SELECT user_id, grant_id, record FROM oauth_grants")
+			.all()
+			.map((r: any): [string, string] => [`grant:${r.user_id}:${r.grant_id}`, r.record]),
+		...db
+			.prepare("SELECT user_id, grant_id, token_id, record FROM oauth_tokens")
+			.all()
+			.map((r: any): [string, string] => [
+				`token:${r.user_id}:${r.grant_id}:${r.token_id}`,
+				r.record,
+			]),
+	];
+	const view = {
+		keys: () =>
+			all()
+				.map(([key]) => key)
+				[Symbol.iterator](),
+		entries: () => all()[Symbol.iterator](),
+		[Symbol.iterator]: () => all()[Symbol.iterator](),
+		get: (key: string) => all().find(([k]) => k === key)?.[1],
+		has: (key: string) => all().some(([k]) => k === key),
+		get size() {
+			return all().length;
+		},
+		set(key: string, value: string) {
+			const [kind, a, b, c] = key.split(":");
+			const r = JSON.parse(value);
+			if (kind === "client") {
+				db.prepare(
+					`INSERT INTO oauth_clients (client_id, record, registered_at) VALUES (?, ?, ?)
+					 ON CONFLICT (client_id) DO UPDATE SET record = excluded.record`,
+				).run(a, value, r.registrationDate ?? Math.floor(Date.now() / 1000));
+			} else if (kind === "grant") {
+				db.prepare(
+					`INSERT INTO oauth_grants (user_id, grant_id, client_id, record, auth_code_id,
+					   refresh_token_id, previous_refresh_token_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					 ON CONFLICT (user_id, grant_id) DO UPDATE SET client_id = excluded.client_id,
+					   record = excluded.record, auth_code_id = excluded.auth_code_id,
+					   refresh_token_id = excluded.refresh_token_id,
+					   previous_refresh_token_id = excluded.previous_refresh_token_id,
+					   created_at = excluded.created_at`,
+				).run(
+					a,
+					b,
+					r.clientId,
+					value,
+					r.authCodeId ?? null,
+					r.refreshTokenId ?? null,
+					r.previousRefreshTokenId ?? null,
+					r.createdAt ?? 0,
+				);
+			} else if (kind === "token") {
+				db.prepare(
+					`INSERT INTO oauth_tokens (user_id, grant_id, token_id, record, expires_at) VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT (user_id, grant_id, token_id) DO UPDATE SET record = excluded.record,
+					   expires_at = excluded.expires_at`,
+				).run(a, b, c, value, r.expiresAt);
+			} else {
+				throw new Error(`not a token store key: ${key}`);
+			}
+			return view;
+		},
+		delete(key: string) {
+			const [kind, a, b, c] = key.split(":");
+			if (kind === "client") {
+				return (
+					db.prepare("DELETE FROM oauth_clients WHERE client_id = ?").run(a).changes > 0
+				);
+			}
+			if (kind === "grant") {
+				return (
+					db
+						.prepare("DELETE FROM oauth_grants WHERE user_id = ? AND grant_id = ?")
+						.run(a, b).changes > 0
+				);
+			}
+			return (
+				db
+					.prepare(
+						"DELETE FROM oauth_tokens WHERE user_id = ? AND grant_id = ? AND token_id = ?",
+					)
+					.run(a, b, c).changes > 0
+			);
+		},
+	};
+	return view;
 }
 
 /** One Durable Object's storage in memory: the synchronous KV API and the alarm */
@@ -113,8 +281,8 @@ export function rateLimiter(limit = 10) {
 
 export function makeEnv() {
 	return {
-		OAUTH_KV: memoryKV(),
-		VAULT_ENTITIES: memoryKV(),
+		OAUTH_DB: makeD1(),
+		ACCOUNTS_DB: makeAccountsD1(),
 		PENDING_LOGINS: pendingLoginsNamespace(),
 		REGISTER_RATE_LIMITER: rateLimiter(),
 		GOOGLE_CLIENT_ID: "google-id",
