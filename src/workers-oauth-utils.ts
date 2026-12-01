@@ -4,7 +4,7 @@
 
 import type { Context } from "hono";
 import type { AuthRequest, ClientInfo, OAuthHelpers } from "./oauth-provider";
-import { COOKIE_PREFIX } from "./oauth-server-info";
+import { COOKIE_PREFIX, oauthServerInfo } from "./oauth-server-info";
 import type { PendingLogins } from "./pending-logins";
 
 /** What each sign-in provider is asked to share (the upstream scopes), shown on the picker too */
@@ -210,10 +210,238 @@ export interface ApprovalDialogOptions {
 	state: string;
 }
 
+// --- Pages ---
+//
+// Every page the login layer shows (the provider picker and the error pages) is built here, in the
+// design of the GoPlausible app (goplausible-worker/dapp: src/theme/tokens.css, the intro and home
+// views): its colour tokens for the dark and light themes, its type, radii, shadows and motion. The
+// theme follows the device's setting (prefers-color-scheme). Branding comes from each server's
+// oauth-server-info.ts; nothing here is specific to one server.
+//
+// Each page has a strict Content-Security-Policy: no source by default, the one inline style and
+// script allowed by a per-response nonce, images only from this origin, data: URLs and the origin of
+// the server's own logo and icon, no framing (RFC 9700 §4.16), no caching. No page loads anything
+// from a third party: the provider marks are inline SVG and the fonts are system fallbacks unless the
+// visitor has the brand fonts installed. The picker sets no form-action: browsers apply it to the
+// redirects that follow the form too, and the form's POST ends in a redirect to the provider.
+
+/** The look of every login-layer page: the GoPlausible app's tokens, dark first, light by device setting */
+const LOGIN_PAGE_CSS = `
+:root{color-scheme:dark;--bg:#060b07;--ink:#eef6ea;--dim:#9db39a;--green:#62d02c;--lime:#8ff05a;--deep:#3d9e1e;--ice:#8fe3ff;--line:rgba(120,220,80,.3);--glass:rgba(12,24,14,.78);--glass2:rgba(20,38,22,.62);--glass-hi:rgba(20,38,22,.9);--well:rgba(8,16,10,.55);--shadow:rgba(0,0,0,.5);--glow:rgba(98,208,44,.14);--danger:#ff8a8a;--font:'Space Grotesk',system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;--mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--ease:cubic-bezier(.2,.7,.2,1)}
+@media (prefers-color-scheme:light){:root{color-scheme:light;--bg:#f3f7f1;--ink:#0f1c10;--dim:#4a5d4b;--green:#2a7411;--lime:#236b0c;--deep:#1d5a09;--ice:#0a6d90;--line:rgba(47,125,18,.26);--glass:rgba(255,255,255,.84);--glass2:rgba(233,243,228,.92);--glass-hi:rgba(222,238,212,.98);--well:rgba(228,238,222,.75);--shadow:rgba(34,60,24,.14);--glow:rgba(98,208,44,.18);--danger:#b3261e}}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100vh;background:radial-gradient(900px 700px at 30% 10%,var(--glow),transparent 70%),var(--bg);color:var(--ink);font:400 15px/1.5 var(--font);-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+body::before{content:"";position:fixed;inset:0;background-image:linear-gradient(var(--line) 1px,transparent 1px),linear-gradient(90deg,var(--line) 1px,transparent 1px);background-size:120px 120px;opacity:.18;-webkit-mask-image:radial-gradient(70% 70% at 50% 50%,#000,transparent);mask-image:radial-gradient(70% 70% at 50% 50%,#000,transparent);pointer-events:none}
+a{color:var(--lime)}a:hover{color:var(--green)}
+:focus-visible{outline:2px solid var(--green);outline-offset:3px}
+h1{margin:0;font-size:clamp(26px,4.2vw,38px);line-height:1.08;font-weight:700;letter-spacing:-.6px;text-wrap:pretty}
+h2{margin:0;font-size:19px;line-height:1.2;font-weight:700;letter-spacing:-.3px}
+p{margin:0}
+.gp-page{position:relative;width:min(600px,100% - 32px);margin:0 auto;padding:clamp(20px,6vh,64px) 0 40px;display:flex;flex-direction:column;gap:18px}
+.gp-page.gp-wide{width:min(1040px,100% - 32px)}
+.gp-brand{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.gp-brand img{height:44px;width:auto;max-width:200px;object-fit:contain;display:block}
+.gp-brand-desc{color:var(--dim);font-size:14px;max-width:760px;text-wrap:pretty}
+.gp-eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:2.5px;text-transform:uppercase;color:var(--green)}
+.gp-glass{position:relative;border-radius:22px;background:var(--glass);border:1px solid var(--line);box-shadow:0 40px 100px var(--shadow);padding:clamp(22px,3.5vw,36px);display:flex;flex-direction:column;gap:16px;min-width:0}
+.gp-lead{font-size:clamp(16px,1.4vw,18px);color:var(--dim);text-wrap:pretty;overflow-wrap:anywhere}
+.gp-label{font-family:var(--mono);font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:var(--dim)}
+.gp-status{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.gp-badge{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;flex:none;font:700 16px/1 var(--mono);color:var(--danger);border:1px solid color-mix(in srgb,var(--danger) 55%,transparent);background:color-mix(in srgb,var(--danger) 12%,transparent)}
+.gp-code{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--dim);padding:4px 10px;border-radius:999px;border:1px solid var(--line)}
+.gp-detail{margin:0;max-height:260px;overflow:auto;padding:14px 16px;border-radius:14px;background:var(--well);border:1px solid var(--line);font:400 13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.gp-next{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:8px;counter-reset:gp}
+.gp-next li{position:relative;padding:12px 14px 12px 48px;border-radius:14px;background:var(--glass2);border:1px solid var(--line);counter-increment:gp;text-wrap:pretty}
+.gp-next li::before{content:counter(gp);position:absolute;left:12px;top:11px;width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font:600 12px/1 var(--mono);color:var(--lime);border:1px solid var(--green)}
+.gp-picker{display:grid;gap:clamp(22px,3vw,34px);grid-template-columns:minmax(0,1fr)}
+@media (min-width:880px){.gp-picker{grid-template-columns:minmax(0,1.2fr) minmax(0,.8fr)}.gp-aside{border-left:1px solid var(--line);padding-left:clamp(22px,3vw,34px)}}
+.gp-main,.gp-aside{display:flex;flex-direction:column;gap:14px;min-width:0}
+.gp-client{color:var(--lime);overflow-wrap:anywhere}
+.gp-notice{font-size:14px;color:var(--dim)}
+.gp-destination{padding:12px 14px;border-radius:14px;background:var(--well);border:1px solid var(--line);overflow-wrap:anywhere}
+.gp-destination strong{font-family:var(--mono);font-weight:500;color:var(--lime)}
+.gp-callout{padding:14px 16px;border-radius:14px;border:1px solid color-mix(in srgb,var(--green) 55%,transparent);background:color-mix(in srgb,var(--green) 9%,transparent);text-wrap:pretty}
+.gp-scopes{display:flex;flex-direction:column;gap:8px}
+.gp-chips{display:flex;flex-wrap:wrap;gap:6px}
+.gp-chips>div{font:400 12px/1.3 var(--mono);padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--glass2);color:var(--lime);overflow-wrap:anywhere}
+.gp-trust{font-weight:500;overflow-wrap:anywhere}
+.gp-trust strong{font-family:var(--mono);font-weight:500;color:var(--lime)}
+.gp-providers{display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
+@media (min-width:520px){.gp-providers{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.gp-provider{display:flex;align-items:center;gap:12px;width:100%;min-height:58px;padding:12px 16px;border-radius:16px;border:1px solid var(--line);background:var(--glass2);color:var(--ink);font:600 16px/1.2 var(--font);text-align:left;cursor:pointer;transition:border-color .15s,background .15s,transform .15s}
+.gp-provider:hover{border-color:var(--green);background:var(--glass-hi);transform:translateY(-2px)}
+.gp-provider svg{width:30px;height:30px;flex:none;display:block}
+.gp-go{margin-left:auto;color:var(--green);font-size:20px;line-height:1}
+.gp-busy .gp-provider{pointer-events:none;opacity:.55}
+.gp-busy .gp-provider.gp-chosen{opacity:1;border-color:var(--green)}
+.gp-chosen .gp-go{animation:gpSpin .9s linear infinite}
+.gp-actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.gp-btn{display:inline-flex;align-items:center;gap:10px;padding:11px 20px;border-radius:14px;border:1.5px solid var(--line);background:transparent;color:var(--ink);font:600 15px/1.2 var(--font);cursor:pointer;transition:border-color .15s,color .15s}
+.gp-btn:hover{border-color:var(--green);color:var(--lime)}
+.gp-quiet{font-size:14px;color:var(--dim)}
+.gp-facts{margin:0;display:flex;flex-direction:column}
+.gp-facts>div{display:grid;gap:3px;padding:10px 0;border-top:1px solid var(--line)}
+.gp-facts dt{font-family:var(--mono);font-size:12px;color:var(--dim)}
+.gp-facts dd{margin:0;font:400 13px/1.5 var(--mono);overflow-wrap:anywhere}
+.gp-shares{display:flex;flex-direction:column}
+.gp-shares>div{font:400 13px/1.5 var(--mono);padding:8px 0;border-top:1px solid var(--line)}
+.gp-foot{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 14px;font-family:var(--mono);font-size:12px;color:var(--dim)}
+.gp-foot a{color:var(--dim)}.gp-foot a:hover{color:var(--lime)}
+@keyframes gpIn{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
+@keyframes gpSpin{to{transform:rotate(360deg)}}
+.gp-in{animation:gpIn .7s var(--ease) both}
+.gp-d1{animation-delay:.08s}.gp-d2{animation-delay:.16s}.gp-d3{animation-delay:.24s}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+`;
+
 /**
- * Renders an approval dialog for OAuth authorization
- * The dialog displays information about the client and server
- * and includes a form to submit approval
+ * The provider marks: the GoPlausible app's OAuth glyphs (dapp src/components/intro/BrandMarks.jsx,
+ * OAuthIcon), inline so the page loads nothing from the providers' sites
+ */
+const PROVIDER_MARKS: Record<Provider, string> = {
+	google:
+		'<path d="M12 6.5a5.5 5.5 0 1 0 5.3 7h-5.3v-2.2h7.6c.1.4.1.8.1 1.2a7.7 7.7 0 1 1-2.3-5.5l-1.6 1.6A5.4 5.4 0 0 0 12 6.5z"/>',
+	github:
+		'<path d="M12 5.5a6.5 6.5 0 0 0-2.1 12.7c.3 0 .4-.1.4-.3v-1.2c-1.8.4-2.2-.8-2.2-.8-.3-.7-.7-.9-.7-.9-.6-.4 0-.4 0-.4.7 0 1 .7 1 .7.6 1 1.6.7 2 .5 0-.4.2-.7.4-.9-1.4-.2-2.9-.7-2.9-3.2 0-.7.2-1.3.7-1.7-.1-.2-.3-.9.1-1.8 0 0 .5-.2 1.8.7a6 6 0 0 1 3.2 0c1.2-.8 1.8-.7 1.8-.7.4.9.1 1.6.1 1.8.4.5.7 1 .7 1.7 0 2.5-1.5 3-2.9 3.2.2.2.4.6.4 1.2v1.8c0 .2.1.4.4.3A6.5 6.5 0 0 0 12 5.5z"/>',
+	linkedin:
+		'<rect x="6.5" y="10" width="2.4" height="7.5"/><circle cx="7.7" cy="7.3" r="1.4"/><path d="M10.6 10h2.3v1c.4-.7 1.3-1.2 2.4-1.2 2.1 0 2.7 1.3 2.7 3.2v4.5h-2.4v-4c0-1-.2-1.8-1.2-1.8s-1.4.7-1.4 1.8v4h-2.4z"/>',
+	twitter:
+		'<path d="M6.5 6.5h3.4l2.7 3.7 3.3-3.7h1.6l-4.2 4.7 4.7 6.3h-3.4l-2.9-3.9-3.5 3.9H6.6l4.4-4.9z"/>',
+};
+
+/** The provider order on the picker */
+const PICKER_ORDER: readonly Provider[] = ["google", "github", "linkedin", "twitter"];
+
+/** A provider's display name ("X" for twitter); an unknown value is returned as it is */
+export function providerLabel(provider: string): string {
+	return isProvider(provider) ? PROVIDER_LABELS[provider] : provider;
+}
+
+function providerMark(provider: Provider): string {
+	return `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="11.5" fill="#0b1810" stroke="rgba(120,220,80,.3)"/><g fill="#8ff05a">${PROVIDER_MARKS[provider]}</g></svg>`;
+}
+
+/** A fresh nonce for one response's inline style and script */
+function pageNonce(): string {
+	const bytes = new Uint8Array(18);
+	crypto.getRandomValues(bytes);
+	return _b64url(bytes);
+}
+
+/** The origin of an http(s) URL, or "" */
+function webOrigin(value: string | undefined): string {
+	if (!value) return "";
+	try {
+		const url = new URL(value);
+		return url.protocol === "https:" || url.protocol === "http:" ? url.origin : "";
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * The headers of every login-layer page. Images: this origin, data: URLs, and the origin of the
+ * server's logo and icon when they are web URLs (doauth.org's own; the MCP servers use data: URLs).
+ */
+function pageHeaders(
+	server: { logo?: string; favicon?: string },
+	nonce: string,
+	{ script = false, forms = false }: { script?: boolean; forms?: boolean } = {},
+): Headers {
+	const images = new Set(["'self'", "data:"]);
+	for (const origin of [webOrigin(server.logo), webOrigin(server.favicon)]) if (origin) images.add(origin);
+	const csp = [
+		"default-src 'none'",
+		`style-src 'nonce-${nonce}'`,
+		...(script ? [`script-src 'nonce-${nonce}'`] : []),
+		`img-src ${[...images].join(" ")}`,
+		"base-uri 'none'",
+		// A page without a form allows none; the picker's form ends in a redirect to the provider,
+		// which form-action would also have to allow (see the section comment)
+		...(forms ? [] : ["form-action 'none'"]),
+		// No framing, so the provider buttons can't be clickjacked (RFC 9700 §4.16)
+		"frame-ancestors 'none'",
+	].join("; ");
+	return new Headers({
+		"Content-Type": "text/html; charset=utf-8",
+		// A page names one pending login or tells of one: never cache it
+		"Cache-Control": "no-store",
+		"Content-Security-Policy": csp,
+		"X-Frame-Options": "DENY",
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy": "no-referrer",
+	});
+}
+
+/** The page frame shared by the picker and the error pages; every argument is HTML already escaped */
+function pageDocument({
+	title,
+	favicon,
+	nonce,
+	body,
+	script = "",
+}: {
+	title: string;
+	favicon: string;
+	nonce: string;
+	body: string;
+	script?: string;
+}): string {
+	return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>${title}</title>
+${favicon ? `<link rel="icon" href="${favicon}">` : ""}
+<style nonce="${nonce}">${LOGIN_PAGE_CSS}</style>
+</head>
+<body>
+${body}
+${script ? `<script nonce="${nonce}">${script}</script>` : ""}
+</body>
+</html>`;
+}
+
+/** The server's logo and name, at the top of every page */
+function brandHeader(server: { name: string; logo?: string }, delayClass = ""): string {
+	const name = sanitizeHtml(server.name);
+	const logo = server.logo ? sanitizeHtml(server.logo) : "";
+	return `<header class="gp-brand gp-in ${delayClass}">
+${logo ? `<img src="${logo}" alt="${name} Logo">` : ""}
+<span class="gp-eyebrow">${name}</span>
+</header>`;
+}
+
+/** The footer of every page: GoPlausible's terms and privacy policy, and the "Powered by" name */
+function pageFooter(poweredBy: string | undefined): string {
+	return `<footer class="gp-foot gp-in gp-d3">
+<a href="https://goplausible.xyz/terms" target="_blank" rel="noopener noreferrer">Terms of Service</a>
+<span aria-hidden="true">·</span>
+<a href="https://goplausible.xyz/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+<span aria-hidden="true">·</span>
+<span>Powered by <a href="https://algorand.co" target="_blank" rel="noopener noreferrer">${sanitizeHtml(poweredBy || "Algorand")}</a></span>
+</footer>`;
+}
+
+// The picker's script: Cancel goes back (or says the window can be closed), and a second click
+// while the browser is already on its way to a provider is ignored (the dialog's record works once)
+const PICKER_SCRIPT = `(function(){
+var form=document.getElementById("gp-form");
+var cancel=document.getElementById("gp-cancel");
+var note=document.getElementById("gp-cancel-note");
+if(cancel){cancel.addEventListener("click",function(){if(history.length>1){history.back()}else if(note){note.hidden=false}})}
+if(form){
+form.addEventListener("submit",function(e){if(form.getAttribute("data-sent")){e.preventDefault();return}form.setAttribute("data-sent","1");form.classList.add("gp-busy");if(e.submitter){e.submitter.classList.add("gp-chosen")}});
+window.addEventListener("pageshow",function(){form.removeAttribute("data-sent");form.classList.remove("gp-busy");var b=form.querySelector(".gp-chosen");if(b){b.classList.remove("gp-chosen")}});
+}
+})();`;
+
+/**
+ * Renders the provider picker: who is asking, where the user will be sent, what continuing allows,
+ * the requested scopes, what each provider shares, and one button per provider
  *
  * @param request - The HTTP request
  * @param options - Configuration for the approval dialog
@@ -233,521 +461,137 @@ export function renderApprovalDialog(request: Request, options: ApprovalDialogOp
 	const serverDescription = server.description ? sanitizeHtml(server.description) : "";
 	const favicon = server.favicon ? sanitizeHtml(server.favicon) : "";
 	const accessSummary = sanitizeHtml(server.accessSummary);
-	const poweredBy = sanitizeHtml(server.poweredBy || "Algorand");
 
 	// Where the user will be sent: the origin for web addresses, the whole URI for app schemes
 	const returnTo = sanitizeHtml(displayDestination(redirectUri));
 
-	// Safe URLs
-	const logoUrl = server.logo ? sanitizeHtml(server.logo) : "";
 	// The client's own pages, as it registered them, and only as http(s) links: a registered
 	// `javascript:` URL would otherwise run script on this origin when clicked
 	const clientUri = webUrl(client?.clientUri);
 	const policyUri = webUrl(client?.policyUri);
 	const tosUri = webUrl(client?.tosUri);
 
-	// Client contacts
 	const contacts =
 		client?.contacts && client.contacts.length > 0
 			? sanitizeHtml(client.contacts.join(", "))
 			: "";
-
-	// Get redirect URIs
 	const redirectUris =
 		client?.redirectUris && client.redirectUris.length > 0
 			? client.redirectUris.map((uri) => sanitizeHtml(uri))
 			: [];
 
-	// Generate HTML for the approval dialog
-	const htmlContent = `
-    <!DOCTYPE html>
-    <html lang="en">
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title> GoPlausible OAuth Authorization Request | ${clientName}  </title>
-        <link rel="icon" href="${favicon}" />
-        <style>
-          /* Modern, responsive styling with system fonts */
-          :root {
-            --primary-color: #0070f3;
-            --error-color: #f44336;
-            --border-color: #e5e7eb;
-            --text-color: #333;
-            --background-color: #fff;
-            --card-shadow: 0 8px 36px 8px rgba(0, 0, 0, 0.1);
-          }
-          
-          body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, 
-                         Helvetica, Arial, sans-serif, "Apple Color Emoji", 
-                         "Segoe UI Emoji", "Segoe UI Symbol";
-            line-height: 1.6;
-            color: var(--text-color);
-            background-color: #f9fafb;
-            margin: 0;
-            padding: 0;
-          }
-          
-          .container {
-            max-width: 600px;
-            margin: 2rem auto;
-            padding: 1rem;
-          }
-          
-          .precard {
-            padding: 2rem;
-            text-align: center;
-          }
-          
-          .card {
-            background-color: var(--background-color);
-            border-radius: 8px;
-            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.15);
-            padding: 2rem;
-            border: 1px solid #e0e0e0;
-          }
-          
-          .header {
-            text-align: center;
-            margin-bottom: 1.5rem;
-          }
-          
-          .logo {
-            width: 200px;
-            height: auto;
-            margin: 0 auto 1.5rem;
-            display: block;
-            object-fit: contain;
-          }
-          
-          .title {
-            margin: 0;
-            font-size: 1.3rem;
-            font-weight: 400;
-          }
-          
-          .alert {
-            margin: 0;
-            font-size: 1.5rem;
-            font-weight: 400;
-            margin: 1rem 0;
-            text-align: center;
-          }
-          
-          .description {
-            color: #555;
-          }
-          
-          .server-links {
-            margin-top: 1rem;
-            font-size: 0.9rem;
-          }
-          
-          .server-links a {
-            color: var(--primary-color);
-            text-decoration: none;
-          }
-          
-          .server-links a:hover {
-            text-decoration: underline;
-          }
+	const fact = (label: string, value: string) =>
+		value ? `<div><dt>${label}</dt><dd>${value}</dd></div>` : "";
+	const link = (url: string) =>
+		url ? `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>` : "";
 
-          .notice {
-            margin: -0.5rem 0 1rem;
-            font-size: 0.9rem;
-            color: #6b7280;
-            text-align: center;
-          }
+	const nonce = pageNonce();
+	const body = `<main class="gp-page gp-wide">
+${brandHeader(server)}
+${serverDescription ? `<p class="gp-brand-desc gp-in gp-d1">${serverDescription}</p>` : ""}
+<section class="gp-glass gp-picker gp-in gp-d1" aria-labelledby="gp-title">
+<div class="gp-main">
+<div class="gp-eyebrow">Authorization request</div>
+<h1 id="gp-title"><span class="gp-client">${clientName}</span> is requesting access</h1>
+<p class="gp-notice">The application chose this name itself; ${serverName} has not verified it.</p>
+<p class="gp-destination">After you log in, you will be sent to <strong>${returnTo}</strong></p>
+<p class="gp-callout">If you continue, ${accessSummary}</p>
+<div class="gp-scopes">
+<div class="gp-label">Requested scopes:</div>
+<div class="gp-chips">${scope.length > 0 ? scope.map((s) => `<div>${sanitizeHtml(s)}</div>`).join("") : "<div>None specified</div>"}</div>
+</div>
+<p class="gp-trust">Continue only if you trust <strong>${returnTo}</strong>. Choose a provider to log in:</p>
+<form method="post" action="${sanitizeHtml(new URL(request.url).pathname)}" id="gp-form">
+<input type="hidden" name="state" value="${encodedState}">
+<div class="gp-providers">
+${PICKER_ORDER.map(
+	(p) =>
+		`<button type="submit" class="gp-provider" name="provider" value="${p}">${providerMark(p)}<span>Continue with ${PROVIDER_LABELS[p]}</span><span class="gp-go" aria-hidden="true">→</span></button>`,
+).join("\n")}
+</div>
+</form>
+<div class="gp-actions">
+<button type="button" class="gp-btn" id="gp-cancel">Cancel</button>
+<p class="gp-quiet" id="gp-cancel-note" hidden>Nothing has been shared. You can close this window.</p>
+</div>
+</div>
+<aside class="gp-aside" aria-label="About this application">
+<div class="gp-eyebrow">About the application</div>
+<dl class="gp-facts">
+${fact("Name:", clientName)}
+${fact("Website:", link(clientUri))}
+${fact("Privacy Policy:", link(policyUri))}
+${fact("Terms of Service:", link(tosUri))}
+${fact("Redirect URIs:", redirectUris.map((uri) => `<div>${uri}</div>`).join(""))}
+${fact("Contact:", contacts)}
+</dl>
+<div class="gp-label">Your sign-in provider shares:</div>
+<div class="gp-shares">
+${PICKER_ORDER.map((p) => `<div>${PROVIDER_LABELS[p]}: ${sanitizeHtml(UPSTREAM_SCOPES[p])}</div>`).join("\n")}
+</div>
+</aside>
+</section>
+${pageFooter(server.poweredBy)}
+</main>`;
 
-          .destination {
-            margin: 0 0 1.25rem;
-            padding: 0.75rem 1rem;
-            border-radius: 8px;
-            background-color: #eff6ff;
-            border: 1px solid #bfdbfe;
-            word-break: break-all;
-          }
-          
-          .client-info {
-            border: 1px solid #d0d0d0;
-            border-radius: 8px;
-            padding: 1.25rem 1.25rem 0.75rem;
-            margin-bottom: 2rem;
-            background-color: #fafafa;
-            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
-          }
-          
-          .client-name {
-            font-weight: 600;
-            font-size: 1.2rem;
-            margin: 0 0 0.5rem 0;
-          }
-          
-          .client-detail {
-            display: flex;
-            margin-bottom: 0.5rem;
-            align-items: baseline;
-          }
-          
-          .detail-label {
-            font-weight: 500;
-            min-width: 120px;
-          }
-          
-          .detail-value {
-            font-family: SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-            word-break: break-all;
-          }
-          
-          .detail-value a {
-            color: inherit;
-            text-decoration: underline;
-          }
-          
-          .detail-value.small {
-            font-size: 0.8em;
-          }
-          
-          .external-link-icon {
-            font-size: 0.75em;
-            margin-left: 0.25rem;
-            vertical-align: super;
-          }
-          
-          .actions {
-            display: flex;
-            justify-content: flex-end;
-            gap: 1rem;
-            margin-top: 2rem;
-          }
-          
-          .button {
-            padding: 0.9rem 1.75rem;
-            border-radius: 8px;
-            font-weight: 500;
-            cursor: pointer;
-            border: none;
-            font-size: 1rem;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-            transition: all 0.2s ease;
-          }
-          
-          .button:hover {
-            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.15);
-            transform: translateY(-1px);
-          }
-          
-          .button-primary {
-            background-color: var(--primary-color);
-            color: white;
-          }
-          
-          .button-secondary {
-            background-color: #f5f5f5;
-            border: 1px solid #d0d0d0;
-            color: var(--text-color);
-          }
-          
-          .button-secondary:hover {
-            background-color: #ebebeb;
-          }
-          
-          .auth-providers {
-            display: flex;
-            flex-direction: column;
-            gap: 1rem;
-            margin: 1.5rem 0 2rem;
-            padding: 1.25rem;
-            background-color: #f8f9fa;
-            border-radius: 10px;
-            border: 1px solid #e0e0e0;
-          }
-          
-          .provider-button {
-            display: flex;
-            align-items: center;
-            padding: 1rem 1.25rem;
-            border-radius: 8px;
-            border: 1px solid #d0d0d0;
-            background-color: white;
-            cursor: pointer;
-            transition: all 0.2s ease;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
-            margin-bottom: 0.5rem;
-            font-weight: 500;
-          }
-          
-          .provider-button:hover {
-            background-color: #f9fafb;
-            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
-            transform: translateY(-1px);
-          }
-          
-          .provider-button.disabled {
-            opacity: 0.7;
-            cursor: not-allowed;
-            position: relative;
-            background-color: #f9f9f9;
-          }
-          
-          .provider-button.disabled:hover {
-            background-color: #f9f9f9;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
-            transform: none;
-          }
-          
-          .coming-soon {
-            position: absolute;
-            right: 1rem;
-            font-size: 0.7rem;
-            background-color: #f0f0f0;
-            padding: 0.2rem 0.4rem;
-            border-radius: 4px;
-            color: #666;
-          }
-          
-          .provider-logo {
-            width: 28px;
-            height: 28px;
-            margin-right: 1.25rem;
-            object-fit: contain;
-          }
-          
-          .powered-by {
-            text-align: center;
-            margin-top: 1.5rem;
-            font-size: 0.8rem;
-            color: #666;
-          }
-          
-          .powered-by a {
-            color: var(--primary-color);
-            text-decoration: none;
-          }
-          
-          .powered-by a:hover {
-            text-decoration: underline;
-          }
-          
-          /* Responsive adjustments */
-          @media (max-width: 640px) {
-            .auth-providers {
-              gap: 0.75rem;
-            }
-            
-            .provider-button {
-              padding: 0.6rem 0.75rem;
-            }
-            
-            .provider-logo {
-              width: 20px;
-              height: 20px;
-              margin-right: 0.75rem;
-            }
-            
-            .container {
-              margin: 1rem auto;
-              padding: 0.5rem;
-            }
-            
-            .card {
-              padding: 1.5rem;
-            }
-            
-            .client-detail {
-              flex-direction: column;
-            }
-            
-            .detail-label {
-              min-width: unset;
-              margin-bottom: 0.25rem;
-            }
-            
-            .actions {
-              flex-direction: column;
-            }
-            
-            .button {
-              width: 100%;
-            }
-          }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <div class="precard">
-            <div class="header">
-              ${logoUrl ? `<img src="${logoUrl}" alt="${serverName} Logo" class="logo">` : ""}
-              <h1 class="title"><strong>${serverName}</strong></h1>
-            </div>
-            
-            ${serverDescription ? `<p class="description">${serverDescription}</p>` : ""}
-            <div class="server-links">
-              <a href="https://goplausible.xyz/terms" target="_blank" rel="noopener noreferrer">Terms of Service</a> | 
-              <a href="https://goplausible.xyz/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
-            </div>
-          </div>
-            
-          <div class="card">
-            
-            <h2 class="alert"><strong>${clientName}</strong> is requesting access</h2>
-            <p class="notice">The application chose this name itself; ${serverName} has not verified it.</p>
-            <p class="destination">After you log in, you will be sent to <strong>${returnTo}</strong></p>
-            
-            <div class="client-info">
-              <div class="client-detail">
-                <div class="detail-label">Name:</div>
-                <div class="detail-value">
-                  ${clientName}
-                </div>
-              </div>
-              
-              ${
-					clientUri
-						? `
-                <div class="client-detail">
-                  <div class="detail-label">Website:</div>
-                  <div class="detail-value small">
-                    <a href="${clientUri}" target="_blank" rel="noopener noreferrer">
-                      ${clientUri}
-                    </a>
-                  </div>
-                </div>
-              `
-						: ""
-				}
-              
-              ${
-					policyUri
-						? `
-                <div class="client-detail">
-                  <div class="detail-label">Privacy Policy:</div>
-                  <div class="detail-value">
-                    <a href="${policyUri}" target="_blank" rel="noopener noreferrer">
-                      ${policyUri}
-                    </a>
-                  </div>
-                </div>
-              `
-						: ""
-				}
-              
-              ${
-					tosUri
-						? `
-                <div class="client-detail">
-                  <div class="detail-label">Terms of Service:</div>
-                  <div class="detail-value">
-                    <a href="${tosUri}" target="_blank" rel="noopener noreferrer">
-                      ${tosUri}
-                    </a>
-                  </div>
-                </div>
-              `
-						: ""
-				}
-              
-              ${
-					redirectUris.length > 0
-						? `
-                <div class="client-detail">
-                  <div class="detail-label">Redirect URIs:</div>
-                  <div class="detail-value small">
-                    ${redirectUris.map((uri) => `<div>${uri}</div>`).join("")}
-                  </div>
-                </div>
-              `
-						: ""
-				}
-              
-              ${
-					contacts
-						? `
-                <div class="client-detail">
-                  <div class="detail-label">Contact:</div>
-                  <div class="detail-value">${contacts}</div>
-                </div>
-              `
-						: ""
-				}
+	return new Response(
+		pageDocument({
+			title: `${clientName} is requesting access | ${serverName}`,
+			favicon,
+			nonce,
+			body,
+			script: PICKER_SCRIPT,
+		}),
+		{ headers: pageHeaders(server, nonce, { script: true, forms: true }) },
+	);
+}
 
-              <div class="client-detail">
-                <div class="detail-label">Requested scopes:</div>
-                <div class="detail-value small">
-                  ${scope.length > 0 ? scope.map((s) => `<div>${sanitizeHtml(s)}</div>`).join("") : "None specified"}
-                </div>
-              </div>
-            </div>
+/** An error page of the login layer: what happened, and what to do next */
+export interface LoginErrorPage {
+	status: number;
+	/** A short label above the title, such as "Sign-in expired" */
+	eyebrow: string;
+	title: string;
+	/** What happened, as plain text */
+	message: string;
+	/** Text shown word for word in its own box, such as a provider's answer, as plain text */
+	detail?: string;
+	/** What to do next, one plain-text item each */
+	steps: string[];
+}
 
-            <p>If you continue, ${accessSummary}</p>
-
-            <div class="client-info">
-              <div class="client-detail">
-                <div class="detail-label">Your sign-in provider shares:</div>
-                <div class="detail-value small">
-                  ${PROVIDERS.map((p) => `<div>${PROVIDER_LABELS[p]}: ${sanitizeHtml(UPSTREAM_SCOPES[p])}</div>`).join("")}
-                </div>
-              </div>
-            </div>
-            
-            <p>Continue only if you trust ${returnTo}. Choose a provider to log in:</p>
-
-            <form method="post" action="${new URL(request.url).pathname}">
-              <input type="hidden" name="state" value="${encodedState}">
-              
-              <div class="auth-providers">
-                <button type="submit" class="provider-button" style="background-color: #ffffff; border-color: #e1e4e8; color: #24292e; box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);" name="provider" value="google">
-                  <img src="https://www.gstatic.com/marketing-cms/assets/images/d5/dc/cfe9ce8b4425b410b49b7f2dd3f3/g.webp" alt="Google Logo" class="provider-logo">
-                  <span>Continue with Google</span>
-                </button>
-                
-                <button type="submit" class="provider-button" style="background-color: #ffffff; border-color: #e1e4e8; color: #24292e; box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);" name="provider" value="github">
-                  <img src="https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png" alt="GitHub Logo" class="provider-logo">
-                  <span>Continue with GitHub</span>
-                </button>
-                
-           
-                
-                <button type="submit" class="provider-button" style="background-color: #ffffff; border-color: #e1e4e8; color: #24292e; box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);" name="provider" value="linkedin">
-                  <img src="https://content.linkedin.com/content/dam/me/business/en-us/amp/brand-site/v2/bg/LI-Bug.svg.original.svg" alt="LinkedIn Logo" class="provider-logo">
-                  <span>Continue with LinkedIn</span>
-                </button>
-
-                <button type="submit" class="provider-button" style="background-color: #ffffff; border-color: #e1e4e8; color: #24292e; box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);" name="provider" value="twitter">
-                  <img src="https://about.x.com/content/dam/about-twitter/x/brand-toolkit/logo-black.png.twimg.1920.png" alt="X Logo" class="provider-logo">
-                  <span>Continue with X</span>
-                </button>
-
-              </div>
-              
-              <div class="actions">
-                <button type="button" class="button button-secondary" onclick="window.history.back()">Cancel</button>
-              </div>
-            </form>
-          </div>
-          <div class="powered-by">
-            Powered by <a href="https://algorand.co" target="_blank" rel="noopener noreferrer">${poweredBy}</a>
-          </div>
-        </div>
-      </body>
-    </html>
-  `;
-	/* 
-  // Removed because Twitter X has suspended @GoPlausible account based on afalse flag from their automated systems. Appeal sent but till that time the button is commented!
-
-
-  */
-	return new Response(htmlContent, {
-		headers: {
-			"Content-Type": "text/html; charset=utf-8",
-			// The page names one pending login: never cache it
-			"Cache-Control": "no-store",
-			// No framing, so the provider buttons can't be clickjacked (RFC 9700 §4.16)
-			"Content-Security-Policy": "frame-ancestors 'none'",
-			"X-Frame-Options": "DENY",
-		},
-	});
+/**
+ * Renders an error page of the login layer, in the server's own branding (oauth-server-info.ts).
+ * Every value is escaped here, so text from the request or a provider can be passed as it is.
+ * @param headers - Extra headers, such as a cookie to clear
+ */
+export function renderLoginErrorPage(page: LoginErrorPage, headers?: HeadersInit): Response {
+	const server = oauthServerInfo();
+	const nonce = pageNonce();
+	const title = sanitizeHtml(page.title);
+	const body = `<main class="gp-page">
+${brandHeader(server)}
+<section class="gp-glass gp-in gp-d1" aria-labelledby="gp-title">
+<div class="gp-status"><span class="gp-badge" aria-hidden="true">!</span><span class="gp-eyebrow">${sanitizeHtml(page.eyebrow)}</span><span class="gp-code">${page.status}</span></div>
+<h1 id="gp-title">${title}</h1>
+<p class="gp-lead">${sanitizeHtml(page.message)}</p>
+${page.detail !== undefined ? `<pre class="gp-detail">${sanitizeHtml(page.detail)}</pre>` : ""}
+<h2>What to do now</h2>
+<ol class="gp-next">${page.steps.map((step) => `<li>${sanitizeHtml(step)}</li>`).join("")}</ol>
+</section>
+${pageFooter(server.poweredBy)}
+</main>`;
+	const responseHeaders = pageHeaders(server, nonce);
+	new Headers(headers).forEach((value, name) => responseHeaders.append(name, value));
+	return new Response(
+		pageDocument({
+			title: `${title} | ${sanitizeHtml(server.name)}`,
+			favicon: server.favicon ? sanitizeHtml(server.favicon) : "",
+			nonce,
+			body,
+		}),
+		{ status: page.status, headers: responseHeaders },
+	);
 }
 
 export async function revokeUpstreamToken(
@@ -1141,6 +985,37 @@ export function getUpstreamAuthorizeUrl({
 }
 
 /**
+ * The page for a callback without a code: the user cancelled at the provider, or the provider
+ * refused. Shows the provider's OAuth error code when it sent one (RFC 6749 §4.1.2.1), never its
+ * description.
+ * @param provider - The provider the login went to
+ * @param error - The callback's `error` parameter, if any
+ */
+export function missingCodePage(provider?: string, error?: string | null): Response {
+	const name = provider ? providerLabel(provider) : "The sign-in provider";
+	if (error) {
+		const code = /^[a-z_]{1,64}$/.test(error) ? error : "unknown_error";
+		return renderLoginErrorPage({
+			status: 400,
+			eyebrow: "Sign-in not completed",
+			title: `${name} didn't complete the sign-in`,
+			message: `${name} sent you back with "${code}" instead of a sign-in code: the sign-in was cancelled there, or ${name} refused it.`,
+			steps: [
+				"Go back to the application and start the sign-in again.",
+				`When ${name} asks, approve the request to continue.`,
+			],
+		});
+	}
+	return renderLoginErrorPage({
+		status: 400,
+		eyebrow: "Sign-in not completed",
+		title: `${name} sent no sign-in code`,
+		message: `Missing code: ${name} sent you back without a sign-in code.`,
+		steps: ["Go back to the application and start the sign-in again."],
+	});
+}
+
+/**
  * Fetches an authorization token from an upstream service.
  *
  * @param {Object} options
@@ -1174,7 +1049,7 @@ export async function fetchUpstreamAuthToken(
 	},
 ): Promise<[string, null] | [null, Response]> {
 	if (!code) {
-		return [null, new Response("Missing code", { status: 400 })];
+		return [null, missingCodePage()];
 	}
 
 	// Determine if this is a GitHub request based on the URL
@@ -1241,7 +1116,20 @@ export async function fetchUpstreamAuthToken(
 	if (!resp.ok) {
 		await resp.text();
 		console.error("[WORKER_OAUTH_UTILS] Failed to fetch access token");
-		return [null, new Response("Failed to fetch access token", { status: 500 })];
+		return [
+			null,
+			renderLoginErrorPage({
+				status: 500,
+				eyebrow: "Sign-in failed",
+				title: "The sign-in provider didn't accept the sign-in code",
+				message:
+					"Failed to fetch access token: the provider refused to exchange the code it sent back for an access token. Each code works once and only for a short time.",
+				steps: [
+					"Go back to the application and start the sign-in again.",
+					"If it fails again, choose another sign-in provider, or try again later.",
+				],
+			}),
+		];
 	}
 
 	interface authTokenResponse {
@@ -1250,7 +1138,19 @@ export async function fetchUpstreamAuthToken(
 
 	const body = (await resp.json()) as authTokenResponse;
 	if (!body.access_token) {
-		return [null, new Response("Missing access token", { status: 400 })];
+		return [
+			null,
+			renderLoginErrorPage({
+				status: 400,
+				eyebrow: "Sign-in failed",
+				title: "The sign-in provider sent no access token",
+				message: "Missing access token: the provider answered the code exchange without an access token.",
+				steps: [
+					"Go back to the application and start the sign-in again.",
+					"If it fails again, choose another sign-in provider.",
+				],
+			}),
+		];
 	}
 	return [body.access_token, null];
 }

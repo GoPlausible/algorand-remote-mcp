@@ -19,9 +19,12 @@ import {
 	fetchUpstreamAuthToken,
 	generatePendingValue,
 	isProvider,
+	missingCodePage,
 	pendingCookie,
+	providerLabel,
 	redirectToProvider,
 	renderApprovalDialog,
+	renderLoginErrorPage,
 	revokeOwnSession,
 	storePendingRecord,
 	takePendingRecord,
@@ -49,6 +52,20 @@ type HandlerContext = Context<{ Bindings: Env & OAuthEnv }>;
 
 const EXPIRED_LOGIN =
 	"This login is invalid or has expired. Please start again from the application.";
+
+/** The page for a login step whose record is gone: expired, already used, or from another browser */
+function expiredLoginPage(): Response {
+	return renderLoginErrorPage({
+		status: 400,
+		eyebrow: "Sign-in expired",
+		title: "This sign-in has expired",
+		message: EXPIRED_LOGIN,
+		steps: [
+			"Go back to the application you came from and start the sign-in again.",
+			"Each sign-in works once, only in the browser that started it, and for 10 minutes: an older link, a bookmark, or a page reopened later can't finish it.",
+		],
+	});
+}
 
 /** For logs only: the first 6 characters of a user ID, enough to correlate lines without naming the user */
 function shortId(id: unknown): string {
@@ -82,10 +99,16 @@ app.get("/authorize", async (c) => {
 		if (!(error instanceof AuthRequestError)) throw error;
 		console.warn("[OAUTH_HANDLER] Rejected authorization request:", { error: error.error });
 		// Shown here and never redirected: before login, a redirect would make this an open redirector
-		return c.text(
-			`Invalid authorization request: ${error.message} Please return to the application and try again.`,
-			400,
-		);
+		return renderLoginErrorPage({
+			status: 400,
+			eyebrow: "Invalid authorization request",
+			title: "This sign-in request can't be accepted",
+			message: `The application asked to sign you in, but its request is not valid: ${error.message}`,
+			steps: [
+				"Go back to the application and try again.",
+				"If this keeps happening, the application's sign-in settings need fixing: tell its developer what this page says.",
+			],
+		});
 	}
 	const clientId = authReqInfo.clientId;
 	console.log("[OAUTH_HANDLER] Validated OAuth request for Client ID:", clientId);
@@ -121,7 +144,16 @@ app.post("/authorize", async (c) => {
 	const provider = formData.get("provider");
 	console.log(`[OAUTH_HANDLER] Selected provider: ${provider}`);
 	if (!isProvider(provider)) {
-		return c.text("Invalid request: unknown provider", 400);
+		return renderLoginErrorPage({
+			status: 400,
+			eyebrow: "Invalid request",
+			title: "Choose one of the listed sign-in providers",
+			message: "Invalid request: unknown provider. The form named a sign-in provider this server doesn't offer.",
+			steps: [
+				"Go back to the sign-in page and choose Google, GitHub, LinkedIn or X.",
+				"If that page has expired, start again from the application.",
+			],
+		});
 	}
 
 	const requestId = formData.get("state");
@@ -136,7 +168,7 @@ app.post("/authorize", async (c) => {
 		console.warn(
 			"[OAUTH_HANDLER] Rejected provider choice: no matching authorization request for this browser",
 		);
-		return c.text(EXPIRED_LOGIN, 400);
+		return expiredLoginPage();
 	}
 	console.log(
 		"[OAUTH_HANDLER] Processing OAuth approval request for Client ID:",
@@ -171,7 +203,7 @@ app.get("/callback", async (c) => {
 		console.warn(
 			"[OAUTH_HANDLER] Rejected callback: state unknown, expired, already used, or not from this browser",
 		);
-		return c.text(EXPIRED_LOGIN, 400);
+		return expiredLoginPage();
 	}
 
 	// The login record is used up: whatever happens next, clear its cookie (only this login's;
@@ -181,7 +213,16 @@ app.get("/callback", async (c) => {
 		response = await completeLogin(c, login);
 	} catch (error) {
 		console.error("[OAUTH_HANDLER] Error completing login:", { name: (error as Error)?.name });
-		response = c.text("Login failed", 500);
+		response = renderLoginErrorPage({
+			status: 500,
+			eyebrow: "Sign-in failed",
+			title: "Your sign-in couldn't be completed",
+			message: "Login failed: something went wrong on this server while finishing your sign-in. The application received nothing.",
+			steps: [
+				"Go back to the application and start the sign-in again.",
+				"If it fails again, choose another sign-in provider, or try again later.",
+			],
+		});
 	}
 	const withCleared = new Response(response.body, response);
 	withCleared.headers.append("Set-Cookie", await clearPendingCookie(LOGIN_COOKIE, state as string));
@@ -254,7 +295,7 @@ async function completeLogin(c: HandlerContext, login: PendingLogin): Promise<Re
 	// Exchange the code for an access token
 	const code = c.req.query("code");
 	if (!code) {
-		return c.text("Missing code", 400);
+		return missingCodePage(provider, c.req.query("error"));
 	}
 
 	// Configure provider-specific parameters
@@ -283,7 +324,13 @@ async function completeLogin(c: HandlerContext, login: PendingLogin): Promise<Re
 				console.error("[OAUTH_HANDLER] Missing PKCE verifier in the X login record:", {
 					clientId: authReqInfo.clientId,
 				});
-				return c.text("Twitter session expired or PKCE missing", 400);
+				return renderLoginErrorPage({
+					status: 400,
+					eyebrow: "Sign-in expired",
+					title: "This X sign-in can't be finished",
+					message: "Twitter session expired or PKCE missing: the check this server set up with X for this sign-in is gone.",
+					steps: ["Go back to the application and start the sign-in again."],
+				});
 			}
 			redirectUri = new URL("/callback", c.req.url).href;
 			break;
@@ -337,7 +384,18 @@ async function completeLogin(c: HandlerContext, login: PendingLogin): Promise<Re
 	if (!userResponse.ok) {
 		const resText = await userResponse.text();
 		console.error(`[OAUTH_HANDLER] Failed to fetch user info from ${provider}: status ${userResponse.status}`);
-		return c.text(`Failed to fetch user info: ${resText}`, 500);
+		// The provider's answer is shown word for word (the owner's decision, 2026-11-07), escaped
+		return renderLoginErrorPage({
+			status: 500,
+			eyebrow: "Profile unavailable",
+			title: `${providerLabel(provider)} didn't share your profile`,
+			message: `${providerLabel(provider)} accepted the sign-in but refused to send your profile to this server. Failed to fetch user info:`,
+			detail: resText,
+			steps: [
+				"Go back to the application and start the sign-in again.",
+				`If it fails again, check what ${providerLabel(provider)} says above, or choose another sign-in provider.`,
+			],
+		});
 	}
 
 	const res = await userResponse.json();
@@ -395,10 +453,17 @@ async function completeLogin(c: HandlerContext, login: PendingLogin): Promise<Re
 			hasId: !!id,
 			hasEmail: !!email,
 		});
-		return c.text(
-			`Your ${provider} account has no verified email${provider === "twitter" ? " or username" : ""} that this server can use to identify you.`,
-			400,
-		);
+		const label = providerLabel(provider);
+		return renderLoginErrorPage({
+			status: 400,
+			eyebrow: "Account not usable",
+			title: `This ${label} account can't be used here`,
+			message: `Your ${label} account has no verified email${provider === "twitter" ? " or username" : ""} that this server can use to identify you.`,
+			steps:
+				provider === "twitter"
+					? ["Make sure your X account has a username, then start the sign-in again from the application.", "Or choose another sign-in provider."]
+					: [`Add and verify an email address in your ${label} account settings, then start the sign-in again from the application.`, "Or choose another sign-in provider."],
+		});
 	}
 
 	console.log(`[OAUTH_HANDLER] Successfully fetched user info from ${provider}:`, {
@@ -469,7 +534,10 @@ app.all("/logout", async (c) => {
 		});
 	} catch (error) {
 		console.error("[OAUTH_HANDLER] Error revoking grants during logout:", error);
-		return c.text("Logout failed", 500);
+		// An API answer, like the 401s above: /logout is called with a bearer token, never opened as a page
+		return c.json({ error: "server_error", error_description: "Logout failed. Please try again." }, 500, {
+			"Cache-Control": "no-store",
+		});
 	}
 	console.log("[OAUTH_HANDLER] Revoked grants:", { userId: shortId(userId), clientId, revoked });
 

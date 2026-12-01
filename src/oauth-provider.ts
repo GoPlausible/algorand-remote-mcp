@@ -205,6 +205,14 @@ export interface OAuthProviderOptions {
   clientRedirectParams?: (props: any, request: AuthRequest) => Record<string, string | undefined>;
 
   /**
+   * Local modification (dOAuth): what the scheduled cleanup removes from a D1 token store (expired
+   * tokens and codes always; unused clients by this policy, run-1 audit lead 9). It runs only when
+   * the Worker has a cron trigger and OAUTH_STORE is "d1"; on a KV store it does nothing. Unset
+   * means no cleanup. One server on a shared store is enough.
+   */
+  storeCleanup?: StoreCleanupPolicy;
+
+  /**
    * Optional callback function that is called during token exchange.
    * This allows updating the props stored in both the access token and the grant.
    * For example, if the application itself is also a client to some other OAuth API,
@@ -311,7 +319,7 @@ export interface OAuthHelpers {
 
   /**
    * Validates an access token issued by this provider and decrypts its props.
-   * Performs the same checks as API-route authentication: format, existence in KV, expiry.
+   * Performs the same checks as API-route authentication: format, existence in the store, expiry.
    * @param token - The bearer access token (`userId:grantId:secret`)
    * @returns The token's owner, grant, client and decrypted props, or null if the token is not valid
    */
@@ -571,6 +579,12 @@ export interface Grant {
   authCodeWrappedKey?: string;
 
   /**
+   * Local modification (dOAuth): the hash of the authorization code once it has been exchanged, so a
+   * second use of that same code can be told from a guessed one (see refuseUsedCode)
+   */
+  usedAuthCodeId?: string;
+
+  /**
    * PKCE code challenge for this authorization
    * Only present during the authorization code exchange process
    */
@@ -739,6 +753,14 @@ export class OAuthProvider {
    */
   fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     return this.#impl.fetch(request, env, ctx);
+  }
+
+  /**
+   * Local modification (dOAuth): scheduled handler, called by a cron trigger. Cleans a D1 token
+   * store by the storeCleanup option; does nothing without that option or on a KV store.
+   */
+  scheduled(_controller: unknown, env: any, _ctx: ExecutionContext): Promise<void> {
+    return this.#impl.scheduled(env);
   }
 }
 
@@ -983,6 +1005,20 @@ class OAuthProviderImpl {
       const handler = new this.typedDefaultHandler.handler(ctx, env);
       return handler.fetch(request);
     }
+  }
+
+  /**
+   * Local modification (dOAuth): the scheduled cleanup of a D1 token store (see storeCleanup)
+   * @param env - Cloudflare Worker environment variables
+   */
+  async scheduled(env: any): Promise<void> {
+    const policy = this.options.storeCleanup;
+    if (!policy) {
+      console.log('[OAUTH_PROVIDER] Scheduled cleanup: no storeCleanup option, nothing to do');
+      return;
+    }
+    const removed = await cleanOAuthStore(env, { ...policy, grantsIssuedBefore: this.options.grantsIssuedBefore });
+    console.log('[OAUTH_PROVIDER] Scheduled cleanup:', removed ?? 'KV store, nothing to do');
   }
 
   /**
@@ -1325,20 +1361,21 @@ class OAuthProviderImpl {
     const [userId, grantId, _] = codeParts;
 
     // Get the grant
-    const grantKey = `grant:${userId}:${grantId}`;
-    const grantData: Grant | null = await env.OAUTH_KV.get(grantKey, { type: 'json' });
+    const store = oauthStore(env);
+    const grantData: Grant | null = await store.getGrant(userId, grantId);
 
     if (!grantData) {
       return this.createErrorResponse('invalid_grant', 'Grant not found or authorization code expired');
     }
 
-    // Verify that the grant contains an auth code hash
+    // Verify that the grant contains an auth code hash; a code that was exchanged already is refused,
+    // and if it is that very code, the grant is revoked (see refuseUsedCode)
+    const codeHash = await hashSecret(code);
     if (!grantData.authCodeId) {
-      return this.createErrorResponse('invalid_grant', 'Authorization code already used');
+      return this.refuseUsedCode(store, grantData, codeHash);
     }
 
     // Verify the authorization code by comparing its hash to the one in the grant
-    const codeHash = await hashSecret(code);
     if (codeHash !== grantData.authCodeId) {
       return this.createErrorResponse('invalid_grant', 'Invalid authorization code');
     }
@@ -1476,6 +1513,7 @@ class OAuthProviderImpl {
     // - Add the refresh token hash and wrapped key
     // - Make it permanent (no TTL)
     delete grantData.authCodeId;
+    grantData.usedAuthCodeId = codeHash; // to recognize this code if it is presented again
     delete grantData.codeChallenge;
     delete grantData.codeChallengeMethod;
     delete grantData.authCodeWrappedKey;
@@ -1485,11 +1523,7 @@ class OAuthProviderImpl {
     grantData.previousRefreshTokenId = undefined; // No previous token for first use
     grantData.previousRefreshTokenWrappedKey = undefined; // No previous token for first use
 
-    // Update the grant with the refresh token hash and no TTL
-    await env.OAUTH_KV.put(grantKey, JSON.stringify(grantData));
-    console.log('[OAUTH_PROVIDER] [OAUTH_KV] Updated grant after authorization code exchange:', { userId: shortUserId(userId), grantId });
-
-    // Store access token with denormalized grant information
+    // Access token with denormalized grant information
     const accessTokenData: Token = {
       id: accessTokenId,
       grantId: grantId,
@@ -1504,11 +1538,17 @@ class OAuthProviderImpl {
       },
     };
 
-    // Save access token with TTL (using the potentially callback-provided TTL)
-    await env.OAUTH_KV.put(`token:${userId}:${grantId}:${accessTokenId}`, JSON.stringify(accessTokenData), {
-      expirationTtl: accessTokenTTL,
-    });
-    console.log('[OAUTH_PROVIDER]  [OAUTH_KV] Stored new access token:', { userId: shortUserId(userId), grantId, tokenId: accessTokenId, expiresAt: accessTokenExpiresAt });
+    // Update the grant with the refresh token hash and no TTL, and save the access token with its TTL
+    // (the potentially callback-provided one). Local modification (dOAuth): a D1 store does both only
+    // while the grant still holds this code, so a code is redeemed once even by concurrent requests
+    // (RFC 6749 §4.1.2); a KV store always writes.
+    if (!(await store.exchangeCode(grantData, codeHash, accessTokenData, accessTokenTTL))) {
+      console.warn('[OAUTH_PROVIDER] Authorization code was redeemed by another request:', { userId: shortUserId(userId), grantId });
+      // The other request used this same code: a second use, so revoke what the first one got
+      return this.refuseUsedCode(store, await store.getGrant(userId, grantId), codeHash);
+    }
+    console.log('[OAUTH_PROVIDER] Updated grant after authorization code exchange:', { userId: shortUserId(userId), grantId });
+    console.log('[OAUTH_PROVIDER] Stored new access token:', { userId: shortUserId(userId), grantId, tokenId: accessTokenId, expiresAt: accessTokenExpiresAt });
 
     // Return the tokens
     return new Response(
@@ -1526,6 +1566,25 @@ class OAuthProviderImpl {
   }
 
   /**
+   * Local modification (dOAuth, the owner's decision of 2026-12-01): refuses an authorization code
+   * whose grant has already been exchanged, and, when the presented code is the very code that was
+   * exchanged, revokes the grant with its tokens. RFC 6749 §4.1.2: "If an authorization code is used
+   * more than once, the authorization server MUST deny the request and SHOULD revoke (when possible)
+   * all tokens previously issued based on that authorization code." The proof is the code's hash,
+   * kept in the grant as usedAuthCodeId: the `userId:grantId` prefix of a code is not secret (access
+   * and refresh tokens carry it too), so a guessed code with a known prefix revokes nothing.
+   * @param grant - The grant as read now (null if it is gone)
+   * @param codeHash - The hash of the presented code
+   */
+  private async refuseUsedCode(store: OAuthStore, grant: Grant | null, codeHash: string): Promise<Response> {
+    if (grant && grant.usedAuthCodeId && grant.usedAuthCodeId === codeHash) {
+      await store.revokeGrant(grant.userId, grant.id);
+      console.warn('[OAUTH_PROVIDER] Authorization code used again: grant revoked:', { userId: shortUserId(grant.userId), grantId: grant.id });
+    }
+    return this.createErrorResponse('invalid_grant', 'Authorization code already used');
+  }
+
+  /**
    * Handles the refresh token grant type
    * Issues a new access token using a refresh token
    * @param body - The parsed request body
@@ -1535,6 +1594,28 @@ class OAuthProviderImpl {
    */
   private async handleRefreshTokenGrant(body: any, clientInfo: ClientInfo, env: any): Promise<Response> {
     console.log('[OAUTH_PROVIDER] Handling refresh_token grant');
+    // Local modification (dOAuth, run-1 audit lead 5): a D1 store writes the rotated grant back
+    // only if no other request changed it since this one read it. If one did, read it again: a
+    // grant revoked in between (logout) is gone, so the refresh fails instead of bringing it back;
+    // a concurrent refresh with the same token has left this token as the previous one, which
+    // still works. A KV store always writes, so there is one attempt.
+    for (let attempt = 1; attempt <= MAX_REFRESH_ATTEMPTS; attempt++) {
+      const response = await this.refreshTokenGrantAttempt(body, clientInfo, env);
+      if (response !== GRANT_CHANGED) return response;
+      console.warn('[OAUTH_PROVIDER] Grant changed during refresh, reading it again:', { attempt });
+    }
+    throw new Error(`Refresh: the grant changed during ${MAX_REFRESH_ATTEMPTS} attempts in a row`);
+  }
+
+  /**
+   * One attempt at the refresh token grant
+   * @returns The response, or GRANT_CHANGED when another request changed the grant in between
+   */
+  private async refreshTokenGrantAttempt(
+    body: any,
+    clientInfo: ClientInfo,
+    env: any
+  ): Promise<Response | typeof GRANT_CHANGED> {
     const refreshToken = body.refresh_token;
 
     if (!refreshToken) {
@@ -1553,12 +1634,17 @@ class OAuthProviderImpl {
     const providedTokenHash = await generateTokenId(refreshToken);
 
     // Get the associated grant using userId in the key
-    const grantKey = `grant:${userId}:${grantId}`;
-    const grantData: Grant | null = await env.OAUTH_KV.get(grantKey, { type: 'json' });
+    const store = oauthStore(env);
+    const grantData: Grant | null = await store.getGrant(userId, grantId);
 
     if (!grantData) {
       return this.createErrorResponse('invalid_grant', 'Grant not found');
     }
+    // The refresh token state as read, for the conditional write below
+    const readState = {
+      refreshTokenId: grantData.refreshTokenId,
+      previousRefreshTokenId: grantData.previousRefreshTokenId,
+    };
 
     // Check if the provided token matches either the current or previous refresh token
     const isCurrentToken = grantData.refreshTokenId === providedTokenHash;
@@ -1577,7 +1663,7 @@ class OAuthProviderImpl {
     // without a numeric createdAt counts as older than any cutoff.
     const cutoff = this.options.grantsIssuedBefore;
     if (cutoff && !(typeof grantData.createdAt === 'number' && grantData.createdAt >= cutoff)) {
-      await env.OAUTH_KV.delete(grantKey);
+      await store.deleteGrant(userId, grantId);
       console.warn('[OAUTH_PROVIDER] Refused refresh of a grant issued before the cutoff:', { userId: shortUserId(userId), grantId });
       return this.createErrorResponse('invalid_grant', 'This grant predates the current login rules; log in again');
     }
@@ -1709,11 +1795,7 @@ class OAuthProviderImpl {
     grantData.refreshTokenId = newRefreshTokenId;
     grantData.refreshTokenWrappedKey = newRefreshTokenWrappedKey;
 
-    // Save the updated grant
-    await env.OAUTH_KV.put(grantKey, JSON.stringify(grantData));
-    console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Updated grant after refresh token exchange:', { userId: shortUserId(userId), grantId });
-
-    // Store new access token with denormalized grant information
+    // New access token with denormalized grant information
     const accessTokenData: Token = {
       id: accessTokenId,
       grantId: grantId,
@@ -1728,11 +1810,13 @@ class OAuthProviderImpl {
       },
     };
 
-    // Save access token with TTL (using the potentially callback-provided TTL)
-    await env.OAUTH_KV.put(`token:${userId}:${grantId}:${accessTokenId}`, JSON.stringify(accessTokenData), {
-      expirationTtl: accessTokenTTL,
-    });
-    console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Stored new access token:', { userId: shortUserId(userId), grantId, tokenId: accessTokenId, expiresAt: accessTokenExpiresAt });
+    // Save the updated grant, and the access token with its TTL (the potentially callback-provided
+    // one). A D1 store does both only if the grant is still as read above (see handleRefreshTokenGrant).
+    if (!(await store.rotateRefresh(grantData, readState, accessTokenData, accessTokenTTL))) {
+      return GRANT_CHANGED;
+    }
+    console.log('[OAUTH_PROVIDER] Updated grant after refresh token exchange:', { userId: shortUserId(userId), grantId });
+    console.log('[OAUTH_PROVIDER] Stored new access token:', { userId: shortUserId(userId), grantId, tokenId: accessTokenId, expiresAt: accessTokenExpiresAt });
 
     // Return the new access token and refresh token
     return new Response(
@@ -1789,10 +1873,10 @@ class OAuthProviderImpl {
 
     if (isAccessToken || isRefreshToken) {
       // The owning client: from the access token record, or from the grant for a refresh token
+      const store = oauthStore(env);
       const ownerClientId: string | undefined = isAccessToken
-        ? ((await env.OAUTH_KV.get(`token:${userId}:${grantId}:${tokenId}`, { type: 'json' })) as Token | null)?.grant
-            .clientId
-        : ((await env.OAUTH_KV.get(`grant:${userId}:${grantId}`, { type: 'json' })) as Grant | null)?.clientId;
+        ? (await store.getToken(userId, grantId, tokenId))?.grant.clientId
+        : (await store.getGrant(userId, grantId))?.clientId;
       if (ownerClientId === undefined) {
         // Removed in the meantime: nothing left to revoke (RFC 7009 §2.2)
         return new Response(null, { status: 200 });
@@ -1818,8 +1902,7 @@ class OAuthProviderImpl {
    * @param env - Cloudflare Worker environment variables
    */
   private async revokeSpecificAccessToken(tokenId: string, userId: string, grantId: string, env: any): Promise<void> {
-    const tokenKey = `token:${userId}:${grantId}:${tokenId}`;
-    await env.OAUTH_KV.delete(tokenKey);
+    await oauthStore(env).deleteToken(userId, grantId, tokenId);
   }
 
   /**
@@ -1831,8 +1914,7 @@ class OAuthProviderImpl {
    * @returns Promise<boolean> indicating if the token is valid
    */
   private async validateAccessToken(tokenId: string, userId: string, grantId: string, env: any): Promise<boolean> {
-    const tokenKey = `token:${userId}:${grantId}:${tokenId}`;
-    const tokenData = await env.OAUTH_KV.get(tokenKey, { type: 'json' });
+    const tokenData = await oauthStore(env).getToken(userId, grantId, tokenId);
 
     if (!tokenData) {
       return false;
@@ -1852,8 +1934,7 @@ class OAuthProviderImpl {
    * @returns Promise<boolean> indicating if the token is valid
    */
   private async validateRefreshToken(tokenId: string, userId: string, grantId: string, env: any): Promise<boolean> {
-    const grantKey = `grant:${userId}:${grantId}`;
-    const grantData = await env.OAUTH_KV.get(grantKey, { type: 'json' });
+    const grantData = await oauthStore(env).getGrant(userId, grantId);
 
     if (!grantData) {
       return false;
@@ -1880,8 +1961,9 @@ class OAuthProviderImpl {
       return this.createErrorResponse('invalid_request', 'Method not allowed', 405);
     }
 
-    // Local modification: registration is open (RFC 7591) and every client is stored for good, so
-    // limit how often one address may register. The Workers rate limiter counts per location.
+    // Local modification: registration is open (RFC 7591) and every client is stored (on a KV store
+    // for good; a D1 store's scheduled cleanup removes unused ones), so limit how often one address
+    // may register. The Workers rate limiter counts per location.
     if (env.REGISTER_RATE_LIMITER) {
       const key = request.headers.get('CF-Connecting-IP') || 'unknown';
       const { success } = await env.REGISTER_RATE_LIMITER.limit({ key });
@@ -2023,8 +2105,8 @@ class OAuthProviderImpl {
     }
 
     // Store client info
-    await env.OAUTH_KV.put(`client:${clientId}`, JSON.stringify(clientInfo));
-    console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Registered new client:', { clientId: clientInfo.clientId, tokenEndpointAuthMethod: clientInfo.tokenEndpointAuthMethod, droppedRedirectUris });
+    await oauthStore(env).putClient(clientInfo);
+    console.log('[OAUTH_PROVIDER] Registered new client:', { clientId: clientInfo.clientId, tokenEndpointAuthMethod: clientInfo.tokenEndpointAuthMethod, droppedRedirectUris });
 
     // Return client information with the original unhashed secret
     const response: Record<string, any> = {
@@ -2091,9 +2173,10 @@ class OAuthProviderImpl {
     const accessTokenId = await generateTokenId(accessToken);
     console.log('[OAUTH_PROVIDER] Extracted userId:', shortUserId(userId), 'grantId:', grantId, 'tokenId:', accessTokenId);
 
-    // Look up the token record, which now contains the denormalized grant information
-    const tokenKey = `token:${userId}:${grantId}:${accessTokenId}`;
-    const tokenData: Token | null = await env.OAUTH_KV.get(tokenKey, { type: 'json' });
+    // Look up the token record, which now contains the denormalized grant information. Local
+    // modification (dOAuth, run-1 audit lead 5): a D1 store finds it only while its grant exists,
+    // so revoking a grant ends its access tokens at once.
+    const tokenData: Token | null = await oauthStore(env).getToken(userId, grantId, accessTokenId);
 
     // Verify token
     if (!tokenData) {
@@ -2169,9 +2252,8 @@ class OAuthProviderImpl {
    * @returns The client information, or null if not found
    */
   async getClient(env: any, clientId: string): Promise<ClientInfo | null> {
-    const clientKey = `client:${clientId}`;
     console.log('[OAUTH_PROVIDER] Fetching client info for clientId:', clientId);
-    const client = await env.OAUTH_KV.get(clientKey, { type: 'json' });
+    const client = await oauthStore(env).getClient(clientId);
     console.log('[OAUTH_PROVIDER] Client found:', !!client);
     return client
   }
@@ -2519,6 +2601,482 @@ async function unwrapKeyWithToken(tokenStr: string, wrappedKeyBase64: string): P
   );
 }
 
+// Token store (local modification, dOAuth, roadmap Phase 2)
+//
+// Clients, grants and access tokens live in one of two stores, chosen per Worker by the variable
+// OAUTH_STORE:
+// - "kv", or unset: Workers KV, binding OAUTH_KV, keys `client:<id>`, `grant:<userId>:<grantId>`
+//   and `token:<userId>:<grantId>:<tokenId>`. This is the behaviour of every dOAuth server before
+//   the move, unchanged.
+// - "d1": a D1 database, binding OAUTH_DB, schema in doauth's client-worker/migrations/. Writes that
+//   depend on what was read are conditional, so a code is redeemed once, and a refresh that races a
+//   logout cannot bring the grant back; an access token is found only while its grant exists (run-1
+//   audit lead 5). Unused clients are removed by the scheduled cleanup (run-1 audit lead 9).
+// A binding alone never selects D1, and an unknown setting, or "d1" without the binding, throws
+// instead of falling back. Every server on a shared store must use the same setting.
+
+/** Unique result of a refresh attempt whose conditional write found the grant changed */
+const GRANT_CHANGED: unique symbol = Symbol('grant changed');
+
+/** Attempts at a refresh before giving up; more than one is needed only on a D1 store, under contention */
+const MAX_REFRESH_ATTEMPTS = 3;
+
+/** KV's largest list page, and the default page size of both stores */
+const MAX_LIST_LIMIT = 1000;
+
+/** A client's last use is written at most once an hour, so a refresh rarely costs an extra row write */
+const CLIENT_USE_GRANULARITY = 60 * 60;
+
+/** The refresh token state of a grant as read, for a conditional write */
+interface RefreshState {
+  refreshTokenId?: string;
+  previousRefreshTokenId?: string;
+}
+
+/** The token store's operations, the same for both backends */
+interface OAuthStore {
+  readonly kind: 'kv' | 'd1';
+  getClient(clientId: string): Promise<ClientInfo | null>;
+  /** Creates or replaces a client record */
+  putClient(client: ClientInfo): Promise<void>;
+  deleteClient(clientId: string): Promise<void>;
+  listClients(options?: ListOptions): Promise<ListResult<ClientInfo>>;
+  /** The grant, or null if there is none (or its unexchanged code has expired) */
+  getGrant(userId: string, grantId: string): Promise<Grant | null>;
+  /** Stores a new grant: an authorization code's, expiring after `ttlSeconds`, or a permanent one */
+  createGrant(grant: Grant, ttlSeconds?: number): Promise<void>;
+  /**
+   * Code exchange: replaces the grant (now without its code, with its first refresh token) and
+   * stores the access token. D1: only while the grant still holds the code `codeId`.
+   * @returns false when the code was redeemed by another request in the meantime, or the grant is gone
+   */
+  exchangeCode(grant: Grant, codeId: string, token: Token, tokenTtl: number): Promise<boolean>;
+  /**
+   * Refresh: replaces the grant (rotated refresh tokens) and stores the access token. D1: only while
+   * the grant's refresh token state is still `expected`, as read.
+   * @returns false when another request changed or deleted the grant in the meantime
+   */
+  rotateRefresh(grant: Grant, expected: RefreshState, token: Token, tokenTtl: number): Promise<boolean>;
+  /** Deletes the grant record (D1: its access tokens go with it) */
+  deleteGrant(userId: string, grantId: string): Promise<void>;
+  /** Deletes the grant and all its access tokens */
+  revokeGrant(userId: string, grantId: string): Promise<void>;
+  listUserGrants(userId: string, options?: ListOptions): Promise<ListResult<Grant>>;
+  /** Stores an access token (implicit flow) */
+  putToken(token: Token, ttlSeconds: number): Promise<void>;
+  /** The access token record, or null. D1: only while its grant exists */
+  getToken(userId: string, grantId: string, tokenId: string): Promise<Token | null>;
+  deleteToken(userId: string, grantId: string, tokenId: string): Promise<void>;
+}
+
+/** Workers KV: the store as it has always been, operation for operation */
+class KvOAuthStore implements OAuthStore {
+  readonly kind = 'kv' as const;
+
+  constructor(private kv: any) {}
+
+  getClient(clientId: string): Promise<ClientInfo | null> {
+    return this.kv.get(`client:${clientId}`, { type: 'json' });
+  }
+
+  async putClient(client: ClientInfo): Promise<void> {
+    await this.kv.put(`client:${client.clientId}`, JSON.stringify(client));
+  }
+
+  async deleteClient(clientId: string): Promise<void> {
+    await this.kv.delete(`client:${clientId}`);
+  }
+
+  async listClients(options?: ListOptions): Promise<ListResult<ClientInfo>> {
+    const response = await this.kv.list(kvListOptions('client:', options));
+    // Fetch all clients in parallel
+    const clients: ClientInfo[] = [];
+    await Promise.all(
+      response.keys.map(async (key: { name: string }) => {
+        const client = await this.getClient(key.name.substring('client:'.length));
+        if (client) clients.push(client);
+      })
+    );
+    return { items: clients, cursor: response.list_complete ? undefined : response.cursor };
+  }
+
+  getGrant(userId: string, grantId: string): Promise<Grant | null> {
+    return this.kv.get(`grant:${userId}:${grantId}`, { type: 'json' });
+  }
+
+  async createGrant(grant: Grant, ttlSeconds?: number): Promise<void> {
+    const key = `grant:${grant.userId}:${grant.id}`;
+    if (ttlSeconds === undefined) {
+      await this.kv.put(key, JSON.stringify(grant));
+    } else {
+      await this.kv.put(key, JSON.stringify(grant), { expirationTtl: ttlSeconds });
+    }
+  }
+
+  async exchangeCode(grant: Grant, _codeId: string, token: Token, tokenTtl: number): Promise<boolean> {
+    // KV can't write conditionally: the grant is replaced whatever happened since it was read
+    await this.kv.put(`grant:${grant.userId}:${grant.id}`, JSON.stringify(grant));
+    await this.putToken(token, tokenTtl);
+    return true;
+  }
+
+  async rotateRefresh(grant: Grant, _expected: RefreshState, token: Token, tokenTtl: number): Promise<boolean> {
+    // KV can't write conditionally: the grant is replaced whatever happened since it was read
+    await this.kv.put(`grant:${grant.userId}:${grant.id}`, JSON.stringify(grant));
+    await this.putToken(token, tokenTtl);
+    return true;
+  }
+
+  async deleteGrant(userId: string, grantId: string): Promise<void> {
+    await this.kv.delete(`grant:${userId}:${grantId}`);
+  }
+
+  async revokeGrant(userId: string, grantId: string): Promise<void> {
+    // Delete all access tokens of this grant, page by page (there may be more than 1000)
+    let cursor: string | undefined;
+    for (;;) {
+      const result = await this.kv.list({ prefix: `token:${userId}:${grantId}:`, ...(cursor ? { cursor } : {}) });
+      if (result.keys.length > 0) {
+        await Promise.all(result.keys.map((key: { name: string }) => this.kv.delete(key.name)));
+      }
+      if (result.list_complete) break;
+      cursor = result.cursor;
+    }
+    // After all tokens are deleted, delete the grant itself
+    await this.kv.delete(`grant:${userId}:${grantId}`);
+  }
+
+  async listUserGrants(userId: string, options?: ListOptions): Promise<ListResult<Grant>> {
+    const response = await this.kv.list(kvListOptions(`grant:${userId}:`, options));
+    // Fetch all grants in parallel
+    const grants: Grant[] = [];
+    await Promise.all(
+      response.keys.map(async (key: { name: string }) => {
+        const grant: Grant | null = await this.kv.get(key.name, { type: 'json' });
+        if (grant) grants.push(grant);
+      })
+    );
+    return { items: grants, cursor: response.list_complete ? undefined : response.cursor };
+  }
+
+  async putToken(token: Token, ttlSeconds: number): Promise<void> {
+    await this.kv.put(`token:${token.userId}:${token.grantId}:${token.id}`, JSON.stringify(token), {
+      expirationTtl: ttlSeconds,
+    });
+  }
+
+  getToken(userId: string, grantId: string, tokenId: string): Promise<Token | null> {
+    return this.kv.get(`token:${userId}:${grantId}:${tokenId}`, { type: 'json' });
+  }
+
+  async deleteToken(userId: string, grantId: string, tokenId: string): Promise<void> {
+    await this.kv.delete(`token:${userId}:${grantId}:${tokenId}`);
+  }
+}
+
+/** KV list() options for a prefix, with the caller's limit and cursor when given */
+function kvListOptions(prefix: string, options?: ListOptions): { prefix: string; limit?: number; cursor?: string } {
+  return {
+    prefix,
+    ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
+  };
+}
+
+/** Unix time in seconds */
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+/**
+ * D1. Each record is kept whole, as JSON in a `record` column, next to the columns its conditional
+ * writes and queries need (schema: client-worker/migrations/0001_oauth_store.sql). A batch() is one
+ * transaction: all its statements apply, or none.
+ */
+class D1OAuthStore implements OAuthStore {
+  readonly kind = 'd1' as const;
+
+  constructor(private db: any) {}
+
+  async getClient(clientId: string): Promise<ClientInfo | null> {
+    const row = await this.db.prepare('SELECT record FROM oauth_clients WHERE client_id = ?').bind(clientId).first();
+    return row ? JSON.parse(row.record) : null;
+  }
+
+  async putClient(client: ClientInfo): Promise<void> {
+    // A replaced record keeps its registration time, last use and pin
+    await this.db
+      .prepare(
+        `INSERT INTO oauth_clients (client_id, record, registered_at) VALUES (?, ?, ?)
+         ON CONFLICT (client_id) DO UPDATE SET record = excluded.record`
+      )
+      .bind(client.clientId, JSON.stringify(client), client.registrationDate ?? nowSeconds())
+      .run();
+  }
+
+  async deleteClient(clientId: string): Promise<void> {
+    await this.db.prepare('DELETE FROM oauth_clients WHERE client_id = ?').bind(clientId).run();
+  }
+
+  async listClients(options?: ListOptions): Promise<ListResult<ClientInfo>> {
+    const limit = listLimit(options);
+    const { results } = await this.db
+      .prepare('SELECT client_id, record FROM oauth_clients WHERE client_id > ? ORDER BY client_id LIMIT ?')
+      .bind(options?.cursor ?? '', limit)
+      .all();
+    return {
+      items: results.map((row: any) => JSON.parse(row.record)),
+      cursor: results.length === limit ? results[results.length - 1].client_id : undefined,
+    };
+  }
+
+  async getGrant(userId: string, grantId: string): Promise<Grant | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT record FROM oauth_grants
+         WHERE user_id = ? AND grant_id = ? AND (expires_at IS NULL OR expires_at > ?)`
+      )
+      .bind(userId, grantId, nowSeconds())
+      .first();
+    return row ? JSON.parse(row.record) : null;
+  }
+
+  async createGrant(grant: Grant, ttlSeconds?: number): Promise<void> {
+    const now = nowSeconds();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO oauth_grants (user_id, grant_id, client_id, record, auth_code_id, refresh_token_id,
+             previous_refresh_token_id, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          grant.userId,
+          grant.id,
+          grant.clientId,
+          JSON.stringify(grant),
+          grant.authCodeId ?? null,
+          grant.refreshTokenId ?? null,
+          grant.previousRefreshTokenId ?? null,
+          grant.createdAt ?? now,
+          ttlSeconds === undefined ? null : now + ttlSeconds
+        ),
+      this.touchClient(grant.clientId, now),
+    ]);
+  }
+
+  async exchangeCode(grant: Grant, codeId: string, token: Token, _tokenTtl: number): Promise<boolean> {
+    const now = nowSeconds();
+    const [update] = await this.db.batch([
+      // Only while the grant still holds this code and it hasn't expired: single use (RFC 6749 §4.1.2)
+      this.db
+        .prepare(
+          `UPDATE oauth_grants
+           SET record = ?, auth_code_id = NULL, refresh_token_id = ?, previous_refresh_token_id = NULL, expires_at = NULL
+           WHERE user_id = ? AND grant_id = ? AND auth_code_id = ? AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .bind(JSON.stringify(grant), grant.refreshTokenId ?? null, grant.userId, grant.id, codeId, now),
+      this.insertTokenIfCurrent(token, grant.refreshTokenId),
+      this.touchClient(grant.clientId, now),
+    ]);
+    return update.meta.changes === 1;
+  }
+
+  async rotateRefresh(grant: Grant, expected: RefreshState, token: Token, _tokenTtl: number): Promise<boolean> {
+    const now = nowSeconds();
+    const [update] = await this.db.batch([
+      // Only while the grant exists and its refresh tokens are as this request read them
+      this.db
+        .prepare(
+          `UPDATE oauth_grants SET record = ?, refresh_token_id = ?, previous_refresh_token_id = ?
+           WHERE user_id = ? AND grant_id = ? AND expires_at IS NULL
+             AND refresh_token_id IS ? AND previous_refresh_token_id IS ?`
+        )
+        .bind(
+          JSON.stringify(grant),
+          grant.refreshTokenId ?? null,
+          grant.previousRefreshTokenId ?? null,
+          grant.userId,
+          grant.id,
+          expected.refreshTokenId ?? null,
+          expected.previousRefreshTokenId ?? null
+        ),
+      this.insertTokenIfCurrent(token, grant.refreshTokenId),
+      this.touchClient(grant.clientId, now),
+    ]);
+    return update.meta.changes === 1;
+  }
+
+  /**
+   * Inserts the access token only if its grant now holds `refreshTokenId`, the fresh refresh token
+   * this request has just written: so only when the conditional UPDATE before it, in the same batch,
+   * changed the grant
+   */
+  private insertTokenIfCurrent(token: Token, refreshTokenId: string | undefined) {
+    return this.db
+      .prepare(
+        `INSERT INTO oauth_tokens (user_id, grant_id, token_id, record, expires_at)
+         SELECT ?, ?, ?, ?, ? FROM oauth_grants WHERE user_id = ? AND grant_id = ? AND refresh_token_id = ?`
+      )
+      .bind(
+        token.userId,
+        token.grantId,
+        token.id,
+        JSON.stringify(token),
+        token.expiresAt,
+        token.userId,
+        token.grantId,
+        refreshTokenId ?? null
+      );
+  }
+
+  /** Records that a client was used (a code issued, or tokens), at most once per CLIENT_USE_GRANULARITY */
+  private touchClient(clientId: string, now: number) {
+    return this.db
+      .prepare(
+        `UPDATE oauth_clients SET last_used_at = ?
+         WHERE client_id = ? AND (last_used_at IS NULL OR last_used_at < ?)`
+      )
+      .bind(now, clientId, now - CLIENT_USE_GRANULARITY);
+  }
+
+  async deleteGrant(userId: string, grantId: string): Promise<void> {
+    // Its access tokens go with it (ON DELETE CASCADE)
+    await this.db.prepare('DELETE FROM oauth_grants WHERE user_id = ? AND grant_id = ?').bind(userId, grantId).run();
+  }
+
+  async revokeGrant(userId: string, grantId: string): Promise<void> {
+    await this.db.batch([
+      this.db.prepare('DELETE FROM oauth_tokens WHERE user_id = ? AND grant_id = ?').bind(userId, grantId),
+      this.db.prepare('DELETE FROM oauth_grants WHERE user_id = ? AND grant_id = ?').bind(userId, grantId),
+    ]);
+  }
+
+  async listUserGrants(userId: string, options?: ListOptions): Promise<ListResult<Grant>> {
+    const limit = listLimit(options);
+    const { results } = await this.db
+      .prepare(
+        `SELECT grant_id, record FROM oauth_grants
+         WHERE user_id = ? AND grant_id > ? AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY grant_id LIMIT ?`
+      )
+      .bind(userId, options?.cursor ?? '', nowSeconds(), limit)
+      .all();
+    return {
+      items: results.map((row: any) => JSON.parse(row.record)),
+      cursor: results.length === limit ? results[results.length - 1].grant_id : undefined,
+    };
+  }
+
+  async putToken(token: Token, _ttlSeconds: number): Promise<void> {
+    await this.db
+      .prepare('INSERT INTO oauth_tokens (user_id, grant_id, token_id, record, expires_at) VALUES (?, ?, ?, ?, ?)')
+      .bind(token.userId, token.grantId, token.id, JSON.stringify(token), token.expiresAt)
+      .run();
+  }
+
+  async getToken(userId: string, grantId: string, tokenId: string): Promise<Token | null> {
+    // Joined with its grant: a revoked grant's tokens are not found, whatever is left of them
+    const row = await this.db
+      .prepare(
+        `SELECT t.record FROM oauth_tokens t
+         JOIN oauth_grants g ON g.user_id = t.user_id AND g.grant_id = t.grant_id
+         WHERE t.user_id = ? AND t.grant_id = ? AND t.token_id = ?`
+      )
+      .bind(userId, grantId, tokenId)
+      .first();
+    return row ? JSON.parse(row.record) : null;
+  }
+
+  async deleteToken(userId: string, grantId: string, tokenId: string): Promise<void> {
+    await this.db
+      .prepare('DELETE FROM oauth_tokens WHERE user_id = ? AND grant_id = ? AND token_id = ?')
+      .bind(userId, grantId, tokenId)
+      .run();
+  }
+}
+
+/** A list page's size: the caller's limit, capped as KV caps it */
+function listLimit(options?: ListOptions): number {
+  const limit = options?.limit ?? MAX_LIST_LIMIT;
+  return Math.max(1, Math.min(limit, MAX_LIST_LIMIT));
+}
+
+/**
+ * The token store this Worker is set to use: OAUTH_STORE "d1" (binding OAUTH_DB), or "kv" or unset
+ * (binding OAUTH_KV). Throws on any other setting, and on "d1" without the binding, rather than
+ * fall back to another store.
+ */
+function oauthStore(env: any): OAuthStore {
+  const setting = env.OAUTH_STORE ?? 'kv';
+  if (setting === 'kv') return new KvOAuthStore(env.OAUTH_KV);
+  if (setting === 'd1') {
+    if (!env.OAUTH_DB) throw new Error('OAUTH_STORE is "d1" but the OAUTH_DB binding is missing');
+    return new D1OAuthStore(env.OAUTH_DB);
+  }
+  throw new Error('OAUTH_STORE must be "kv" or "d1"');
+}
+
+/**
+ * Local modification (dOAuth): what the scheduled cleanup removes from a D1 token store, besides
+ * expired access tokens and codes (run-1 audit lead 9). A client is removed only when no grant
+ * refers to it and it is not pinned. RFC 7591 §5 lets a server "expire registrations for existing
+ * clients meeting certain criteria", to avoid "the resulting proliferation of dead client
+ * identifiers"; the criteria are the server's.
+ */
+export interface StoreCleanupPolicy {
+  /** Days after registration after which a client that was never used is removed */
+  neverUsedClientDays: number;
+  /** Days after its last use after which a client is removed */
+  unusedClientDays: number;
+}
+
+/** What one cleanup removed */
+export interface StoreCleanupResult {
+  expiredTokens: number;
+  expiredCodes: number;
+  grantsBeforeCutoff: number;
+  unusedClients: number;
+}
+
+/**
+ * Local modification (dOAuth): cleans a D1 token store in one transaction: expired access tokens,
+ * expired unexchanged codes (their grants), grants older than `grantsIssuedBefore` (refresh refuses
+ * them anyway), then unused clients by `policy`. On a KV store it does nothing and returns null:
+ * KV expires tokens and codes by itself, and keeps clients.
+ * @param env - Cloudflare Worker environment variables
+ * @param policy - The cleanup policy, the grant cutoff (Unix seconds) and, for tests, the time
+ */
+export async function cleanOAuthStore(
+  env: any,
+  policy: StoreCleanupPolicy & { grantsIssuedBefore?: number; now?: number }
+): Promise<StoreCleanupResult | null> {
+  const store = oauthStore(env);
+  if (store.kind !== 'd1') return null;
+  const db = env.OAUTH_DB;
+  const now = policy.now ?? nowSeconds();
+  const day = 24 * 60 * 60;
+  const [tokens, codes, beforeCutoff, clients] = await db.batch([
+    db.prepare('DELETE FROM oauth_tokens WHERE expires_at < ?').bind(now),
+    db.prepare('DELETE FROM oauth_grants WHERE expires_at IS NOT NULL AND expires_at <= ?').bind(now),
+    db.prepare('DELETE FROM oauth_grants WHERE expires_at IS NULL AND created_at < ?').bind(policy.grantsIssuedBefore ?? 0),
+    db
+      .prepare(
+        `DELETE FROM oauth_clients
+         WHERE pinned = 0
+           AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = oauth_clients.client_id)
+           AND ((last_used_at IS NULL AND registered_at < ?) OR (last_used_at IS NOT NULL AND last_used_at < ?))`
+      )
+      .bind(now - policy.neverUsedClientDays * day, now - policy.unusedClientDays * day),
+  ]);
+  return {
+    expiredTokens: tokens.meta.changes,
+    expiredCodes: codes.meta.changes,
+    grantsBeforeCutoff: beforeCutoff.meta.changes,
+    unusedClients: clients.meta.changes,
+  };
+}
+
 /**
  * Class that implements the OAuth helper methods
  * Provides methods for OAuth operations needed by handlers
@@ -2535,6 +3093,11 @@ class OAuthHelpersImpl implements OAuthHelpers {
   constructor(env: any, provider: OAuthProviderImpl) {
     this.env = env;
     this.provider = provider;
+  }
+
+  /** The token store this Worker is set to use (see oauthStore) */
+  private get store(): OAuthStore {
+    return oauthStore(this.env);
   }
 
   /**
@@ -2706,10 +3269,9 @@ class OAuthHelpersImpl implements OAuthHelpers {
         createdAt: now,
       };
 
-      // Store the grant with a key that includes the user ID
-      const grantKey = `grant:${options.userId}:${grantId}`;
-      await this.env.OAUTH_KV.put(grantKey, JSON.stringify(grant));
-      console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Stored grant for implicit flow:', { userId: shortUserId(options.userId), grantId });
+      // Store the grant, keyed by the user ID and the grant ID
+      await this.store.createGrant(grant);
+      console.log('[OAUTH_PROVIDER] Stored grant for implicit flow:', { userId: shortUserId(options.userId), grantId });
 
       // Store access token with denormalized grant information
       const accessTokenData: Token = {
@@ -2727,12 +3289,8 @@ class OAuthHelpersImpl implements OAuthHelpers {
       };
 
       // Save access token with TTL
-      await this.env.OAUTH_KV.put(
-        `token:${options.userId}:${grantId}:${accessTokenId}`,
-        JSON.stringify(accessTokenData),
-        { expirationTtl: accessTokenTTL }
-      );
-      console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Stored access token for implicit flow:', { userId: shortUserId(options.userId), grantId, tokenId: accessTokenId });
+      await this.store.putToken(accessTokenData, accessTokenTTL);
+      console.log('[OAUTH_PROVIDER] Stored access token for implicit flow:', { userId: shortUserId(options.userId), grantId, tokenId: accessTokenId });
 
       // Build the redirect URL for implicit flow (token in fragment, not query params)
       const redirectUrl = new URL(options.request.redirectUri);
@@ -2781,13 +3339,11 @@ class OAuthHelpersImpl implements OAuthHelpers {
         redirectUri: options.request.redirectUri,
       };
 
-      // Store the grant with a key that includes the user ID
-      const grantKey = `grant:${options.userId}:${grantId}`;
-
-      // Set 10-minute TTL for the grant (will be extended when code is exchanged)
+      // Store the grant, keyed by the user ID and the grant ID, with a 10-minute TTL (removed when
+      // the code is exchanged)
       const codeExpiresIn = 600; // 10 minutes
-      await this.env.OAUTH_KV.put(grantKey, JSON.stringify(grant), { expirationTtl: codeExpiresIn });
-      console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Stored grant with auth code:', { userId: shortUserId(options.userId), grantId });
+      await this.store.createGrant(grant, codeExpiresIn);
+      console.log('[OAUTH_PROVIDER] Stored grant with auth code:', { userId: shortUserId(options.userId), grantId });
 
       // Build the redirect URL for authorization code flow
       const redirectUrl = new URL(options.request.redirectUri);
@@ -2843,8 +3399,8 @@ class OAuthHelpersImpl implements OAuthHelpers {
       newClient.clientSecret = await hashSecret(clientSecret);
     }
 
-    await this.env.OAUTH_KV.put(`client:${clientId}`, JSON.stringify(newClient));
-    console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Created new client:', clientId);
+    await this.store.putClient(newClient);
+    console.log('[OAUTH_PROVIDER] Created new client:', clientId);
 
     // Create the response object
     const clientResponse = { ...newClient };
@@ -2863,39 +3419,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
    * @returns A Promise resolving to the list result with items and optional cursor
    */
   async listClients(options?: ListOptions): Promise<ListResult<ClientInfo>> {
-    // Prepare list options for KV
-    const listOptions: { limit?: number; cursor?: string; prefix: string } = {
-      prefix: 'client:',
-    };
-
-    if (options?.limit !== undefined) {
-      listOptions.limit = options.limit;
-    }
-
-    if (options?.cursor !== undefined) {
-      listOptions.cursor = options.cursor;
-    }
-
-    // Use the KV list() function to get client keys with pagination
-    const response = await this.env.OAUTH_KV.list(listOptions);
-
-    // Fetch all clients in parallel
-    const clients: ClientInfo[] = [];
-    const promises = response.keys.map(async (key: { name: string }) => {
-      const clientId = key.name.substring('client:'.length);
-      const client = await this.provider.getClient(this.env, clientId);
-      if (client) {
-        clients.push(client);
-      }
-    });
-
-    await Promise.all(promises);
-
-    // Return result with cursor if there are more results
-    return {
-      items: clients,
-      cursor: response.list_complete ? undefined : response.cursor,
-    };
+    return this.store.listClients(options);
   }
 
   /**
@@ -2941,8 +3465,8 @@ class OAuthHelpersImpl implements OAuthHelpers {
       delete updatedClient.clientSecret;
     }
 
-    await this.env.OAUTH_KV.put(`client:${clientId}`, JSON.stringify(updatedClient));
-    console.log('[OAUTH_PROVIDER] [OAUTH_KV]  Updated client:', clientId);
+    await this.store.putClient(updatedClient);
+    console.log('[OAUTH_PROVIDER] Updated client:', clientId);
 
     // Create a response object
     const response = { ...updatedClient };
@@ -2962,7 +3486,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
    */
   async deleteClient(clientId: string): Promise<void> {
     // Delete client
-    await this.env.OAUTH_KV.delete(`client:${clientId}`);
+    await this.store.deleteClient(clientId);
   }
 
   /**
@@ -2973,47 +3497,17 @@ class OAuthHelpersImpl implements OAuthHelpers {
    * @returns A Promise resolving to the list result with grant summaries and optional cursor
    */
   async listUserGrants(userId: string, options?: ListOptions): Promise<ListResult<GrantSummary>> {
-    // Prepare list options for KV
-    const listOptions: { limit?: number; cursor?: string; prefix: string } = {
-      prefix: `grant:${userId}:`,
-    };
-
-    if (options?.limit !== undefined) {
-      listOptions.limit = options.limit;
-    }
-
-    if (options?.cursor !== undefined) {
-      listOptions.cursor = options.cursor;
-    }
-
-    // Use the KV list() function to get grant keys with pagination
-    const response = await this.env.OAUTH_KV.list(listOptions);
-
-    // Fetch all grants in parallel and convert to grant summaries
-    const grantSummaries: GrantSummary[] = [];
-    const promises = response.keys.map(async (key: { name: string }) => {
-      const grantData: Grant | null = await this.env.OAUTH_KV.get(key.name, { type: 'json' });
-      if (grantData) {
-        // Create a summary with only the public fields
-        const summary: GrantSummary = {
-          id: grantData.id,
-          clientId: grantData.clientId,
-          userId: grantData.userId,
-          scope: grantData.scope,
-          metadata: grantData.metadata,
-          createdAt: grantData.createdAt,
-        };
-        grantSummaries.push(summary);
-      }
-    });
-
-    await Promise.all(promises);
-
-    // Return result with cursor if there are more results
-    return {
-      items: grantSummaries,
-      cursor: response.list_complete ? undefined : response.cursor,
-    };
+    const { items, cursor } = await this.store.listUserGrants(userId, options);
+    // A summary of each grant, with only the public fields
+    const grantSummaries: GrantSummary[] = items.map((grantData) => ({
+      id: grantData.id,
+      clientId: grantData.clientId,
+      userId: grantData.userId,
+      scope: grantData.scope,
+      metadata: grantData.metadata,
+      createdAt: grantData.createdAt,
+    }));
+    return { items: grantSummaries, cursor };
   }
 
   /**
@@ -3023,47 +3517,8 @@ class OAuthHelpersImpl implements OAuthHelpers {
    * @returns A Promise resolving when the revocation is confirmed.
    */
   async revokeGrant(grantId: string, userId: string): Promise<void> {
-    // Construct the full grant key with user ID
-    const grantKey = `grant:${userId}:${grantId}`;
-
-    // Delete all access tokens associated with this grant
-    const tokenPrefix = `token:${userId}:${grantId}:`;
-
-    // Handle pagination to ensure we delete all tokens even if there are more than 1000
-    let cursor: string | undefined;
-    let allTokensDeleted = false;
-
-    // Continue fetching and deleting tokens until we've processed all of them
-    while (!allTokensDeleted) {
-      const listOptions: { prefix: string; cursor?: string } = {
-        prefix: tokenPrefix,
-      };
-
-      if (cursor) {
-        listOptions.cursor = cursor;
-      }
-
-      const result = await this.env.OAUTH_KV.list(listOptions);
-
-      // Delete each token in this batch
-      if (result.keys.length > 0) {
-        await Promise.all(
-          result.keys.map((key: { name: string }) => {
-            return this.env.OAUTH_KV.delete(key.name);
-          })
-        );
-      }
-
-      // Check if we need to fetch more tokens
-      if (result.list_complete) {
-        allTokensDeleted = true;
-      } else {
-        cursor = result.cursor;
-      }
-    }
-
-    // After all tokens are deleted, delete the grant itself
-    await this.env.OAUTH_KV.delete(grantKey);
+    // The grant and all its access tokens (a D1 store: in one transaction)
+    await this.store.revokeGrant(userId, grantId);
   }
 
   /**
@@ -3078,9 +3533,10 @@ class OAuthHelpersImpl implements OAuthHelpers {
     }
     const [userId, grantId] = tokenParts;
 
-    // The KV key embeds the SHA-256 of the full token, so only the exact token finds its record
+    // The record is keyed by the SHA-256 of the full token, so only the exact token finds it (on a
+    // D1 store, only while its grant exists)
     const tokenId = await generateTokenId(token);
-    const tokenData: Token | null = await this.env.OAUTH_KV.get(`token:${userId}:${grantId}:${tokenId}`, { type: 'json' });
+    const tokenData: Token | null = await this.store.getToken(userId, grantId, tokenId);
     if (!tokenData) {
       return null;
     }
@@ -3107,8 +3563,8 @@ class OAuthHelpersImpl implements OAuthHelpers {
 /**
  * Local modification (dOAuth): grant listing and revocation outside a request, for code that has an
  * env but no OAuthProvider instance (algorand-remote-mcp's wallet_logout tool). Neither method uses
- * the provider instance.
- * @param env - Cloudflare Worker environment variables (needs OAUTH_KV)
+ * the provider instance. The store follows OAUTH_STORE, as in requests.
+ * @param env - Cloudflare Worker environment variables (needs OAUTH_KV, or OAUTH_DB with OAUTH_STORE "d1")
  */
 export function grantHelpers(env: any): Pick<OAuthHelpers, 'listUserGrants' | 'revokeGrant'> {
   const helpers = new OAuthHelpersImpl(env, undefined as unknown as OAuthProviderImpl);
