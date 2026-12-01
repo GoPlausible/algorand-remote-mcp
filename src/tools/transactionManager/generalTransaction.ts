@@ -244,7 +244,6 @@ export async function registerGeneralTransactionTools(
 
 				// Convert the base64 public key to Uint8Array
 				const publicKeyBuffer = Buffer.from(publicKeyResult.publicKey, "base64");
-				console.log("Public key buffer:", publicKeyBuffer);
 
 				// Get the address from the public key
 				const signerAddr = algosdk.encodeAddress(publicKeyBuffer);
@@ -303,8 +302,6 @@ export async function registerGeneralTransactionTools(
 				console.log("TXID:", txID);
 
 				// Convert the base64 public key to Uint8Array
-
-				console.log("Public key buffer:", publicKeyBuffer);
 
 				// Get the address from the public key
 				const signerAddr = account.addr.toString();

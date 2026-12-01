@@ -199,7 +199,7 @@ export async function getPublicKey(
 		}
 
 		const result = await response.json();
-		console.log("Public key retrieved successfully:", result);
+		console.log("Public key retrieved:", { provider });
 		return { success: true, publicKey: result.public_key };
 	} catch (error: any) {
 		console.error("Error getting public key from vault:", error.message || "Unknown error");
@@ -425,8 +425,10 @@ export async function checkSubjectBinding(
  * @param env Environment with necessary bindings
  * @param email User email
  * @param provider The login provider
- * @param subjectId The provider's permanent user ID; a newly created account is bound to it, and an
- *   account this call did not create must already be bound to it
+ * @param subjectId The provider's permanent user ID (required): a newly created account is bound to
+ *   it by vault-worker, and an account this call did not create must be bound to it (vault-worker binds
+ *   an older account without a binding on first use). This is the only subject check a session needs:
+ *   the MCP servers' init() calls this before any tool exists.
  * @returns Promise resolving to account type
  */
 export async function ensureUserAccount(
@@ -438,6 +440,11 @@ export async function ensureUserAccount(
 	if (!email || !provider) {
 		console.error("No email or no provider provided for account ensurance");
 		return null;
+	}
+	if (!subjectId) {
+		// Every account is bound to the provider's permanent user ID, so a recycled email or X handle
+		// can't inherit it: no ID, no account
+		throw new Error("The access token does not carry the provider's user ID");
 	}
 	console.log(`Checking for an existing account (provider: ${provider})`);
 
@@ -464,7 +471,7 @@ export async function ensureUserAccount(
 	// An account this call did not create may have been created a moment ago, after the caller's own
 	// subject check, by a first use of another provider user with the same name. It must be this
 	// subject's before its key is touched.
-	if (!created && subjectId) {
+	if (!created) {
 		const subjectProblem = await checkSubjectBinding(env, provider, email, subjectId);
 		if (subjectProblem) {
 			throw new Error(subjectProblem);

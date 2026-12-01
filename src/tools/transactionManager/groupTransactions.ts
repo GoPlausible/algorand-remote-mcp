@@ -409,7 +409,6 @@ export function registerGroupTransactionTools(server: McpServer, env: Env, props
 
 						// Convert the base64 public key to Uint8Array
 						const publicKeyBuffer = Buffer.from(publicKeyResult.publicKey, "base64");
-						console.log("Public key buffer:", publicKeyBuffer);
 
 						// Get the address from the public key
 						const signerAddr = algosdk.encodeAddress(publicKeyBuffer);

@@ -25,7 +25,7 @@ import {
 } from "./tools";
 import { type Env, type Props, type State, VaultResponse } from "./types";
 import { ResponseProcessor } from "./utils";
-import { checkSubjectBinding, ensureUserAccount } from "./utils/vaultManager";
+import { ensureUserAccount } from "./utils/vaultManager";
 
 // The Durable Object class behind PENDING_LOGINS must be exported from the main module
 export { PendingLogins } from "./pending-logins";
@@ -68,7 +68,7 @@ export class AlgorandRemoteMCP extends McpAgent<Env, State, Props> {
 		console.log("Current state:", this.state);
 		console.log("Props:", {
 			provider: this.props?.provider,
-			userId: this.props?.id,
+			hasUserId: !!this.props?.id,
 			clientId: this.props?.clientId,
 			hasEmail: !!this.props?.email,
 		});
@@ -81,17 +81,9 @@ export class AlgorandRemoteMCP extends McpAgent<Env, State, Props> {
 				throw new Error("Email and provider must be provided in props");
 			}
 			// Every tool uses the account named by these props, and none is registered until this
-			// check passes: the account must belong to this provider user (a recycled email or X
-			// handle must not inherit someone else's wallet)
-			const subjectProblem = await checkSubjectBinding(
-				this.env,
-				this.props.provider,
-				this.props.email,
-				this.props.id,
-			);
-			if (subjectProblem) {
-				throw new Error(subjectProblem);
-			}
+			// passes: ensureUserAccount refuses an account that belongs to another provider user (a
+			// recycled email or X handle must not inherit someone else's wallet), and a session
+			// without the provider's user ID
 			const accType = await ensureUserAccount(
 				this.env,
 				this.props.email,
@@ -99,7 +91,7 @@ export class AlgorandRemoteMCP extends McpAgent<Env, State, Props> {
 				this.props.id,
 			);
 			console.log(
-				`User ${this.props.id} has a ${accType}-based account on ${this.props.provider} provider`,
+				`The user has a ${accType}-based account on the ${this.props.provider} provider`,
 			);
 		} catch (error: any) {
 			throw new Error(`Failed to ensure user account: ${error.message || "Unknown error"}`);

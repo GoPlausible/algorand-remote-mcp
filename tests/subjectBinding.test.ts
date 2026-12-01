@@ -370,11 +370,9 @@ describe("ensureUserAccount", () => {
 		expect(worker.keys.has("role-ent-old")).toBe(true);
 	});
 
-	it("refuses an account another provider user created after the caller's own check", async () => {
+	it("refuses an existing account bound to another provider user (the only check init() relies on)", async () => {
 		const { env, db, worker } = vaultEnv();
-		// init() checks first: no account yet
-		expect(await checkSubjectBinding(env, "google", EMAIL, SUBJECT)).toBeNull();
-		// meanwhile the recycled address's other owner logs in and gets the account
+		// a recycled address: its other owner logged in first and holds the account
 		plantAccount(db, { entityId: "ent-theirs", subject: OTHER });
 		await expect(ensureUserAccount(env, EMAIL, "google", SUBJECT)).rejects.toThrow(
 			/different google user/,
@@ -417,6 +415,24 @@ describe("ensureUserAccount", () => {
 		await expect(ensureUserAccount(env, EMAIL, "google", SUBJECT)).rejects.toThrow(
 			/Failed to create entity/,
 		);
+	});
+
+	it("binds an older account without a binding to its first user", async () => {
+		const { env, db, accounts } = vaultEnv();
+		plantAccount(db); // imported from KV, no subject binding yet
+		await expect(ensureUserAccount(env, EMAIL, "google", SUBJECT)).resolves.toBe("vault");
+		expect(subjectOf(db, "ent-old")).toBe(SUBJECT); // written by vault-worker's subject route
+		expectReadOnly(accounts);
+		await expect(ensureUserAccount(env, EMAIL, "google", OTHER)).rejects.toThrow(
+			/different google user/,
+		);
+	});
+
+	it("refuses a session without the provider's user ID, asking vault-worker nothing", async () => {
+		const { env, worker } = vaultEnv();
+		await expect(ensureUserAccount(env, EMAIL, "google", undefined)).rejects.toThrow(/user ID/);
+		await expect(ensureUserAccount(env, EMAIL, "google", "")).rejects.toThrow(/user ID/);
+		expect(worker.requests).toEqual([]);
 	});
 
 	it("needs the account store", async () => {

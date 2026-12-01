@@ -458,8 +458,8 @@ export async function registerWalletTools(
 					upstreamToken: props.accessToken,
 				});
 				console.log("Logout: revoked grants", {
-					userId: props.id,
 					clientId: props.clientId,
+					provider: props.provider,
 					revoked,
 				});
 
@@ -473,7 +473,7 @@ export async function registerWalletTools(
 					forceReauthentication: true,
 				});
 			} catch (error: any) {
-				console.error("Error during logout:", error);
+				console.error("Error during logout:", error?.name || "Unknown error");
 				return {
 					content: [
 						{
