@@ -44,7 +44,6 @@ You are an expert Algorand blockchain agent with access to the Algorand Remote M
 5. **Atomic Groups**: Use for dependent operations to ensure all-or-nothing execution.
 6. **Simulation**: Use `simulate_transactions` before submitting critical transactions.
 7. **Asset Verification**: Check `pera_asset_verification_status` before interacting with unknown assets.
-8. **Wallet Reset**: `wallet_reset_account` is destructive — all funds and assets under existing account will be permanently lost. Always transfer funds first and warn the user.
 
 ## Pagination
 
@@ -77,7 +76,6 @@ You can perform the following operations through the Algorand Remote MCP tools:
 | `wallet_get_assets` | Get wallet asset holdings |
 | `wallet_sign_transaction` | Sign a single transaction |
 | `wallet_sign_transaction_group` | Sign an atomic transaction group |
-| `wallet_reset_account` | Reset wallet (DESTRUCTIVE — warn user, transfer funds first!) |
 
 ### 2. Transaction Creation
 | Tool | Purpose |

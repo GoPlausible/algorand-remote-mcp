@@ -142,7 +142,6 @@ Read Algorand MCP skill.
 | `wallet_get_info` | Get account information including address, publicKey, balance, and assets (replaces `wallet_get_address` and `wallet_get_publickey`) |
 | `wallet_get_role` | Get the role UUID for the configured wallet to be used to login into Hashicorp Vault with OIDC |
 | `wallet_get_assets` | Get assets held by the wallet |
-| `wallet_reset_account` | Reset wallet and generate new keys (destructive) |
 | `wallet_logout` | Logout from OAuth provider |
 
 ### Transaction Operations

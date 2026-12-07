@@ -4,8 +4,10 @@
  *
  * Accounts live in the dOAuth account store, the D1 database `doauth-accounts` (binding ACCOUNTS_DB),
  * shared with doauth.org. This server only reads it (readAccount): doauth's client-worker and
- * vault-worker are its only writers (the owner's decision, 2026-12-01). Accounts are created, bound
- * to the provider's user ID and deleted through vault-worker's routes (HCV_WORKER).
+ * vault-worker are its only writers (the owner's decision, 2026-12-01). Accounts are created and bound
+ * to the provider's user ID through vault-worker's routes (HCV_WORKER). This server deletes no account
+ * or key: the wallet reset was removed (2026-12-07, the owner's decision of 2026-12-05), because it
+ * changed the account's subject and destroyed a key that may be a DID's root key.
  */
 
 import * as algosdk from "algosdk";
@@ -79,89 +81,6 @@ export async function createKeypair(
 		return { success: true, keyName: keyName };
 	} catch (error: any) {
 		console.error("Error creating keypair in vault:", error.message || "Unknown error");
-		return { success: false, keyName: keyName, error: error.message || "Unknown error" };
-	}
-}
-
-/**
- * Delete a Ed25519 keypair in the vault
- * @param env Environment with HCV_WORKER binding
- * @param keyName Optional name for the keypair
- * @returns Promise resolving to keypair deletion status
- */
-export async function deleteKeypair(
-	env: Env,
-	keyName: string,
-	provider: string,
-): Promise<KeypairResponse> {
-	if (!env.HCV_WORKER || !keyName) {
-		console.error("Hashicorp Vault worker not configured");
-		return { success: false, keyName: keyName, error: "Hashicorp Vault worker not configured" };
-	}
-	try {
-		const response = await env.HCV_WORKER.fetch(
-			`${env.HCV_WORKER_URL}/${provider}/transit/keys/${keyName}`,
-			{
-				method: "DELETE",
-				headers: {
-					"Content-Type": "application/json",
-				},
-			},
-		);
-
-		if (!response.ok) {
-			const errorText = await refusalText(response);
-			console.error("Failed to delete keypair in vault:", errorText);
-			return { success: false, keyName: keyName, error: errorText };
-		}
-
-		const result = await response.json();
-		return { success: true, keyName: keyName };
-	} catch (error: any) {
-		console.error("Error deleting keypair in vault:", error.message || "Unknown error");
-		return { success: false, keyName: keyName, error: error.message || "Unknown error" };
-	}
-}
-
-export async function deleteEntity(
-	env: Env,
-	keyName: string,
-	entityId: string,
-	roleId: string,
-	provider: string,
-): Promise<KeypairResponse> {
-	if (!env.HCV_WORKER || !keyName) {
-		console.error("Hashicorp Vault worker not configured");
-		return { success: false, keyName: keyName, error: "Hashicorp Vault worker not configured" };
-	}
-	try {
-		const response = await env.HCV_WORKER.fetch(
-			`${env.HCV_WORKER_URL}/${provider}/v1/identity/entity/id`,
-			{
-				method: "DELETE",
-				headers: {
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify({
-					id: entityId,
-					role: roleId,
-					email: keyName,
-					provider: provider,
-				}),
-			},
-		);
-
-		if (!response.ok) {
-			const errorText = await refusalText(response);
-			console.error("Failed to delete entity in vault:", errorText);
-			return { success: false, keyName: keyName, error: errorText };
-		}
-
-		const result = await response.json();
-		console.log("Entity, Entity Alias and Role deleted successfully:", result);
-		return { success: true, keyName: keyName };
-	} catch (error: any) {
-		console.error("Error deleting keypair in vault:", error.message || "Unknown error");
 		return { success: false, keyName: keyName, error: error.message || "Unknown error" };
 	}
 }
