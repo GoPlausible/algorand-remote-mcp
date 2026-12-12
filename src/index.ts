@@ -307,4 +307,12 @@ export default new OAuthProvider({
 	protectedResourceMetadata: {
 		resourceName: "Algorand Remote MCP",
 	},
+	// Token binding (RFC 8707, the owner, 2026-12-12): this server's tokens are for its own resources,
+	// the ones its Protected Resource Metadata names (the whole server, /mcp and /sse), and the other
+	// servers on the shared store refuse them, as this one refuses theirs. The MCP authorization spec
+	// (2025-11-25, "Token Handling"): "MCP servers MUST only accept tokens that are valid for use with
+	// their own resources." MCP clients send the resource they connect to ("Resource Parameter
+	// Implementation"); a client that sends none is bound to the whole server. No allowedRedirectHosts:
+	// this server stays open to the MCP clients our users connect.
+	resourceIndicators: { resources: ["/", "/mcp", "/sse"], defaultResource: "/" },
 });

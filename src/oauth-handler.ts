@@ -504,8 +504,9 @@ async function completeLogin(c: HandlerContext, login: PendingLogin): Promise<Re
 /**
  * Logout endpoint: revokes the caller's own session.
  *
- * Requires `Authorization: Bearer <access token>`. Who is logging out (user, client, provider)
- * comes from that validated token, never from query parameters. Then revokeOwnSession revokes
+ * Requires `Authorization: Bearer <access token>`, issued for this server (its audience). Who is
+ * logging out (user, client, provider) comes from that validated token, never from query parameters.
+ * Then revokeOwnSession revokes
  * the upstream provider token and this user's grants for that client; client registrations are
  * never deleted.
  */
@@ -522,9 +523,10 @@ app.all("/logout", async (c) => {
 		return c.body(null, 401, { "WWW-Authenticate": 'Bearer realm="OAuth"' });
 	}
 
-	const session = await c.env.OAUTH_PROVIDER.unwrapToken(token);
+	// Only a token issued for this server (RFC 8707: its audience holds one of this server's resources)
+	const session = await c.env.OAUTH_PROVIDER.unwrapToken(token, c.req.url);
 	if (!session) {
-		console.log("[OAUTH_HANDLER] Logout rejected: invalid or expired access token");
+		console.log("[OAUTH_HANDLER] Logout rejected: invalid, expired, or not issued for this server");
 		return invalidToken("Invalid or expired access token");
 	}
 

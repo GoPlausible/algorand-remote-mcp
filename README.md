@@ -43,7 +43,7 @@ Use `/mcp` with clients that support Streamable HTTP, and `/sse` with older ones
 }
 ```
 
-The client signs in with [dOAuth](https://doauth.org) (OAuth 2.1 with PKCE) on the first connection. It finds the authorization server from the server's Protected Resource Metadata ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)), at `https://algorandmcp.goplausible.xyz/.well-known/oauth-protected-resource/mcp` (and `/sse`).
+The client signs in with [dOAuth](https://doauth.org) (OAuth 2.1 with PKCE) on the first connection. It finds the authorization server from the server's Protected Resource Metadata ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)), at `https://algorandmcp.goplausible.xyz/.well-known/oauth-protected-resource/mcp` (and `/sse`). The tokens are bound to this server with Resource Indicators ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)): the client sends the metadata's `resource` (`https://algorandmcp.goplausible.xyz/mcp`, `/sse`, or the origin), and a token works here only, not at doauth.org or the other MCP server.
 
 Restart your LLM agent and prompt:
 ```

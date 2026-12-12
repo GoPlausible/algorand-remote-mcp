@@ -223,6 +223,29 @@ export interface OAuthProviderOptions {
   protectedResourceMetadata?: ProtectedResourceMetadataOptions;
 
   /**
+   * Local modification (dOAuth, 2026-12-12): Resource Indicators (RFC 8707), which bind every grant and
+   * access token to this server's own protected resources, so that a token issued by one server on the
+   * shared token store is refused by the others. The MCP authorization spec (2025-11-25, "Token
+   * Handling"): "MCP servers MUST only accept tokens that are valid for use with their own resources."
+   * A `resource` sent to /authorize or /token must be one of them (`invalid_target` otherwise); with
+   * none, the grant is bound to `defaultResource`; API requests and unwrapToken accept only access
+   * tokens whose audience holds one of them. Unset means the API routes given as paths, the first one
+   * the default; with protectedResourceMetadata set, the origin too, as the default.
+   */
+  resourceIndicators?: ResourceIndicatorOptions;
+
+  /**
+   * Local modification (dOAuth, 2026-12-12): the hosts a client's redirect URI may name at this server,
+   * for a server that serves only its operator's own applications. A host is given exactly
+   * (`example.com`), or as `*.example.com` for every subdomain of example.com, at any depth (not
+   * example.com itself, which needs its own entry). Applied at /register (a redirect URI on another
+   * host is dropped, as one the protocol's redirect URI rule refuses), at /authorize (whatever server
+   * registered the client: the store is shared), and when a grant from before resource binding is
+   * first bound to this server. Unset means every host the protocol's rule accepts.
+   */
+  allowedRedirectHosts?: string[];
+
+  /**
    * Optional callback function that is called during token exchange.
    * This allows updating the props stored in both the access token and the grant.
    * For example, if the application itself is also a client to some other OAuth API,
@@ -259,6 +282,26 @@ export interface ProtectedResourceMetadataOptions {
   resourceName?: string;
   /** RFC 9728 §2 `resource_documentation`: a page of information for developers */
   resourceDocumentation?: string;
+}
+
+/**
+ * Local modification (dOAuth): this server's protected resources, for Resource Indicators (RFC 8707)
+ */
+export interface ResourceIndicatorOptions {
+  /**
+   * The resources, as paths on this server's origin: `/` for the origin itself (`https://<host>`),
+   * `/mcp` for `https://<host>/mcp`. Their URLs are this server's resource identifiers (RFC 8707 §2,
+   * RFC 9728 §1.2), in the form without a trailing slash for the origin (the MCP authorization spec,
+   * "Canonical Server URI").
+   */
+  resources: string[];
+  /**
+   * The resource a grant is bound to when the client names none. RFC 8707 §2.1: "If the client omits
+   * the "resource" parameter when requesting authorization, the authorization server MAY process the
+   * request with no specific resource or by using a predefined default resource value." One of
+   * `resources`.
+   */
+  defaultResource: string;
 }
 
 // Using ExportedHandler from Cloudflare Workers Types for both API and default handlers
@@ -341,11 +384,13 @@ export interface OAuthHelpers {
 
   /**
    * Validates an access token issued by this provider and decrypts its props.
-   * Performs the same checks as API-route authentication: format, existence in the store, expiry.
+   * Performs the same checks as API-route authentication: format, existence in the store, expiry,
+   * and (local modification, dOAuth) an audience that holds one of this server's resources.
    * @param token - The bearer access token (`userId:grantId:secret`)
-   * @returns The token's owner, grant, client and decrypted props, or null if the token is not valid
+   * @param requestUrl - The URL of the request that carried the token: its origin is this server's
+   * @returns The token's owner, grant, client and decrypted props, or null if the token is not valid here
    */
-  unwrapToken(token: string): Promise<UnwrappedToken | null>;
+  unwrapToken(token: string, requestUrl: string | URL): Promise<UnwrappedToken | null>;
 }
 
 /**
@@ -372,6 +417,8 @@ export interface UnwrappedToken {
   clientId: string;
   scope: string[];
   expiresAt: number;
+  /** Local modification (dOAuth): the resources the token is for (RFC 8707) */
+  audience: string[];
   props: any;
 }
 
@@ -413,6 +460,13 @@ export interface AuthRequest {
    * PKCE code challenge method (plain or S256)
    */
   codeChallengeMethod?: string;
+
+  /**
+   * Local modification (dOAuth): the resources the grant is for (RFC 8707 §2.1), as this server's
+   * resource identifiers: the `resource` values of the request, or the default resource. Absent from
+   * requests parsed before resource binding.
+   */
+  resource?: string[];
 }
 
 /**
@@ -634,6 +688,15 @@ export interface Grant {
    * Absent on grants created before dOAuth recorded it.
    */
   redirectUri?: string;
+
+  /**
+   * Local modification (dOAuth, 2026-12-12): the resources the grant is for (RFC 8707 §2.1: "the
+   * requested resource is applicable to the full authorization grant"), as resource identifiers of the
+   * server that issued it. Access tokens are issued for these or a part of them (RFC 8707 §2.2). Absent
+   * from grants created before resource binding: such a grant is bound at its next token request, to
+   * the server that handles it (see tokenAudience).
+   */
+  audience?: string[];
 }
 
 /**
@@ -672,6 +735,14 @@ export interface Token {
    * The encryption key for props, wrapped with this token
    */
   wrappedEncryptionKey: string;
+
+  /**
+   * Local modification (dOAuth, 2026-12-12): the token's audience, the resources it may be used at
+   * (RFC 8707 §2: "The authorization server SHOULD audience-restrict issued access tokens to the
+   * resource(s) indicated by the "resource" parameter"). A server accepts the token only when one of
+   * them is its own. Absent from tokens issued before resource binding, which no server accepts.
+   */
+  audience?: string[];
 
   /**
    * Denormalized grant information for faster access
@@ -824,6 +895,13 @@ class OAuthProviderImpl {
   private typedApiHandlers: Array<[string, TypedHandler]>;
 
   /**
+   * Local modification (dOAuth): this server's resources as paths on its origin, and the default one
+   * (see the resourceIndicators option)
+   */
+  private resourcePaths: string[];
+  private defaultResourcePath: string;
+
+  /**
    * Creates a new OAuth provider instance
    * @param options - Configuration options for the provider
    */
@@ -879,6 +957,48 @@ class OAuthProviderImpl {
     this.validateEndpoint(options.tokenEndpoint, 'tokenEndpoint');
     if (options.clientRegistrationEndpoint) {
       this.validateEndpoint(options.clientRegistrationEndpoint, 'clientRegistrationEndpoint');
+    }
+
+    // Local modification (dOAuth): this server's resources (RFC 8707). Unset, the API routes given as
+    // paths, and the origin when it has a Protected Resource Metadata document (then the default)
+    const pathRoutes = this.typedApiHandlers.map(([route]) => route).filter((route) => this.isPath(route));
+    const resources =
+      options.resourceIndicators ??
+      (options.protectedResourceMetadata
+        ? { resources: ['/', ...pathRoutes], defaultResource: '/' }
+        : { resources: pathRoutes, defaultResource: pathRoutes[0] ?? '' });
+    if (resources.resources.length === 0) {
+      throw new TypeError('resourceIndicators: no resource (give the option when no API route is a path)');
+    }
+    for (const path of resources.resources) {
+      if (!path.startsWith('/') || path.includes('?') || path.includes('#') || canonicalResource(`https://h${path}`) !== `https://h${path === '/' ? '' : path}`) {
+        throw new TypeError(`resourceIndicators: ${path} is not a path without a query or fragment`);
+      }
+    }
+    if (!resources.resources.includes(resources.defaultResource)) {
+      throw new TypeError('resourceIndicators: defaultResource must be one of resources');
+    }
+    this.resourcePaths = [...new Set(resources.resources)];
+    this.defaultResourcePath = resources.defaultResource;
+
+    // Protected Resource Metadata names only resources a token can be bound to: a client that follows
+    // a metadata document must get a token this server accepts (RFC 9728 §7.4)
+    if (options.protectedResourceMetadata) {
+      for (const [route] of this.typedApiHandlers) {
+        if (this.isPath(route) && !this.resourcePaths.includes(route)) {
+          throw new TypeError(`resourceIndicators: the API route ${route} has a metadata document but is not one of resources`);
+        }
+      }
+      if (!this.resourcePaths.includes('/')) {
+        throw new TypeError('resourceIndicators: the origin has a metadata document but "/" is not one of resources');
+      }
+    }
+
+    // Local modification (dOAuth): the hosts a redirect URI may name (allowedRedirectHosts)
+    for (const host of options.allowedRedirectHosts ?? []) {
+      if (!/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(host)) {
+        throw new TypeError(`allowedRedirectHosts: ${host} is not a lowercase host name, or *. and one`);
+      }
     }
 
     this.options = {
@@ -1004,7 +1124,7 @@ class OAuthProviderImpl {
       if (parsed.isRevocationRequest) {
         response = await this.handleRevocationRequest(parsed.body, parsed.clientInfo, env);
       } else {
-        response = await this.handleTokenRequest(parsed.body, parsed.clientInfo, env);
+        response = await this.handleTokenRequest(parsed.body, parsed.clientInfo, env, url);
       }
 
       return this.addCorsHeaders(withNoStore(response), request);
@@ -1159,6 +1279,142 @@ class OAuthProviderImpl {
     return `Bearer ${params.join(', ')}`;
   }
 
+  // Local modification (dOAuth, 2026-12-12): Resource Indicators (RFC 8707). The methods below that
+  // OAuthHelpersImpl calls are not private, as for getClient.
+
+  /** This server's resource identifiers, on the origin of `url` (see the resourceIndicators option) */
+  ownResources(url: URL): string[] {
+    return this.resourcePaths.map((path) => canonicalResource(`${url.origin}${path}`)!);
+  }
+
+  /** The resource a grant is bound to when the client names none, on the origin of `url` */
+  defaultResource(url: URL): string {
+    return canonicalResource(`${url.origin}${this.defaultResourcePath}`)!;
+  }
+
+  /**
+   * Whether `resource`, a resource identifier as stored, names one of this server's resources by its
+   * path (its origin is not checked: OAuthHelpers has no request)
+   */
+  isResourcePath(resource: string): boolean {
+    try {
+      const url = new URL(resource);
+      return this.resourcePaths.includes(url.pathname) && url.search === '' && canonicalResource(resource) === resource;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The `resource` values of a request, checked against this server's own resources. RFC 8707 §2.1: "If
+   * the authorization server fails to parse the provided value(s) or does not consider the resource(s)
+   * acceptable, it should reject the request with an error response using the error code
+   * "invalid_target"". Only this server's own resources are acceptable: a token is for the server that
+   * issues it (the MCP authorization spec, "Token Handling").
+   * @returns Their identifiers, without repeats (none when none was sent); or why they are refused
+   */
+  checkResources(url: URL, values: string[] = []): { resources: string[] } | { problem: string } {
+    const own = this.ownResources(url);
+    const resources: string[] = [];
+    for (const value of values) {
+      const resource = canonicalResource(value);
+      if (resource === null) {
+        return { problem: 'A resource must be an absolute URI without a fragment (RFC 8707 section 2).' };
+      }
+      if (!own.includes(resource)) {
+        return { problem: `The resource is not one of this server's: ${own.join(', ')}.` };
+      }
+      if (!resources.includes(resource)) resources.push(resource);
+    }
+    return { resources };
+  }
+
+  /** Whether an access token's audience holds one of this server's resources, on the origin of `url` */
+  isOwnAudience(url: URL, audience: string[] | undefined): boolean {
+    const own = this.ownResources(url);
+    return Array.isArray(audience) && audience.some((resource) => own.includes(resource));
+  }
+
+  /**
+   * The audience of an access token that this server's token endpoint issues from `grant`, and the
+   * grant's own (RFC 8707 §2.2): "The resource value(s) that is acceptable to an authorization server in
+   * fulfilling an access token request is at its sole discretion based on local policy or
+   * configuration. In the case of a "refresh_token" or "authorization_code" grant type request, such
+   * policy may limit the acceptable resources to those that were originally granted by the resource
+   * owner or a subset thereof."
+   * - `resource` values sent: each must be this server's (checkResources) and within the grant's
+   *   resources, so a refresh may narrow but never widen; the token is for them, the grant keeps its
+   *   own ("any refresh token that is returned is bound to the full original grant").
+   * - None sent: the token is for the grant's resources that are this server's. A grant bound to
+   *   another server's resources is refused: each server issues tokens only for itself.
+   * - A grant without resources (from before resource binding, or authorized before it): bound now to
+   *   this server, its default resource and any sent; the token is for those sent, or the default. On
+   *   a server with allowedRedirectHosts, only for a client whose every redirect URI is on those hosts.
+   * Every refusal is `invalid_target` (RFC 8707 §2: "The requested resource is invalid, missing,
+   * unknown, or malformed"), the requested resource being the one sent or, when none is, the grant's.
+   */
+  private tokenAudience(
+    url: URL,
+    grant: Grant,
+    clientInfo: ClientInfo,
+    requested: string[] = []
+  ): { audience: string[]; grantAudience: string[] } | Response {
+    const checked = this.checkResources(url, requested);
+    if ('problem' in checked) return this.createErrorResponse('invalid_target', checked.problem);
+    const sent = checked.resources;
+
+    if (Array.isArray(grant.audience) && grant.audience.length > 0) {
+      const granted = grant.audience;
+      if (sent.length > 0) {
+        if (!sent.every((resource) => granted.some((g) => resourceCovers(g, resource)))) {
+          return this.createErrorResponse('invalid_target', 'The resource was not granted: a token request may narrow the grant\'s resources but never widen them.');
+        }
+        return { audience: sent, grantAudience: granted };
+      }
+      const own = this.ownResources(url);
+      const audience = granted.filter((resource) => own.includes(resource));
+      if (audience.length === 0) {
+        console.warn('[OAUTH_PROVIDER] Token request for a grant bound to another server:', { userId: shortUserId(grant.userId), grantId: grant.id });
+        return this.createErrorResponse('invalid_target', 'This grant is for another server\'s resources; use that server\'s token endpoint.');
+      }
+      return { audience, grantAudience: granted };
+    }
+
+    // A grant without resources: bound now to this server
+    if (this.options.allowedRedirectHosts && clientInfo.redirectUris.some((uri) => this.redirectHostProblem(uri))) {
+      console.warn('[OAUTH_PROVIDER] Refused to bind a grant from before resource binding to this server: the client has a redirect URI on another host:', { clientId: clientInfo.clientId });
+      return this.createErrorResponse('invalid_target', 'This server does not issue tokens to this client; sign in again at the server it belongs to.');
+    }
+    const fallback = this.defaultResource(url);
+    console.log('[OAUTH_PROVIDER] Binding a grant from before resource binding to this server:', { userId: shortUserId(grant.userId), grantId: grant.id });
+    return {
+      audience: sent.length > 0 ? sent : [fallback],
+      grantAudience: [...new Set([fallback, ...sent])],
+    };
+  }
+
+  /**
+   * Local modification (dOAuth, 2026-12-12): why the allowedRedirectHosts option refuses `uri`, or null
+   * (also when the option is unset)
+   */
+  redirectHostProblem(uri: string): string | null {
+    const hosts = this.options.allowedRedirectHosts;
+    if (!hosts) return null;
+    let hostname: string;
+    try {
+      hostname = new URL(uri).hostname;
+    } catch {
+      return 'A redirect URI must be an absolute URI';
+    }
+    const allowed = hosts.some((host) => (host.startsWith('*.') ? hostname.endsWith(host.slice(1)) : hostname === host));
+    return allowed ? null : `A redirect URI must be on a host this server serves (${hosts.join(', ')})`;
+  }
+
+  /** Why this server refuses the redirect URI `uri`: the protocol's rule, then its own hosts; or null */
+  redirectUriRefusal(uri: string): string | null {
+    return redirectUriProblem(uri) ?? this.redirectHostProblem(uri);
+  }
+
   /**
    * Checks if a URL matches the configured client registration endpoint
    * @param url - The URL to check
@@ -1203,6 +1459,8 @@ class OAuthProviderImpl {
     for (const [key, value] of formData.entries()) {
       body[key] = value;
     }
+    // Local modification (dOAuth): every `resource` value, as RFC 8707 §2 allows several
+    body.resource = formData.getAll('resource').map(String);
 
     // Get client ID from request
     const authHeader = request.headers.get('Authorization');
@@ -1212,15 +1470,16 @@ class OAuthProviderImpl {
     // Local modification (dOAuth): RFC 6749 §5.2, invalid_client: "If the client attempted to
     // authenticate via the "Authorization" request header field, the authorization server MUST
     // respond with an HTTP 401 (Unauthorized) status code and include the "WWW-Authenticate"
-    // response header field matching the authentication scheme used by the client."
+    // response header field matching the authentication scheme used by the client." Otherwise the
+    // section's default, "an HTTP 400 (Bad Request) status code (unless specified otherwise)" (the
+    // owner's choice, 2026-12-12): a 401 would need a WWW-Authenticate field (RFC 9110 §15.5.2, "The
+    // server generating a 401 response MUST send a WWW-Authenticate header field"), and a client that
+    // sent its credentials in the form, or none, used no HTTP authentication scheme to name in one.
     const usedBasic = !!authHeader && authHeader.startsWith('Basic ');
     const invalidClient = (description: string) =>
-      this.createErrorResponse(
-        'invalid_client',
-        description,
-        401,
-        usedBasic ? { 'WWW-Authenticate': 'Basic realm="OAuth"' } : {}
-      );
+      usedBasic
+        ? this.createErrorResponse('invalid_client', description, 401, { 'WWW-Authenticate': 'Basic realm="OAuth"' })
+        : this.createErrorResponse('invalid_client', description, 400);
 
     if (usedBasic) {
       // Basic auth (RFC 6749 §2.3.1: the client ID and secret are form-urlencoded, then joined)
@@ -1424,6 +1683,10 @@ class OAuthProviderImpl {
       // not implemented: introspection_endpoint_auth_methods_supported
       // not implemented: introspection_endpoint_auth_signing_alg_values_supported
       code_challenge_methods_supported: ['S256'], // PKCE is required, with S256 only
+      // Local modification (dOAuth, 2026-12-12): RFC 9728 §4, "JSON array containing a list of resource
+      // identifiers for OAuth protected resources that can be used with this authorization server":
+      // the only resources its tokens are for (RFC 8707; see the resourceIndicators option)
+      protected_resources: this.ownResources(requestUrl),
     };
 
     return new Response(JSON.stringify(metadata), {
@@ -1463,14 +1726,14 @@ class OAuthProviderImpl {
    * @param env - Cloudflare Worker environment variables
    * @returns Response with token data or error
    */
-  private async handleTokenRequest(body: any, clientInfo: ClientInfo, env: any): Promise<Response> {
+  private async handleTokenRequest(body: any, clientInfo: ClientInfo, env: any, url: URL): Promise<Response> {
     // Handle different grant types
     const grantType = body.grant_type;
 
     if (grantType === 'authorization_code') {
-      return this.handleAuthorizationCodeGrant(body, clientInfo, env);
+      return this.handleAuthorizationCodeGrant(body, clientInfo, env, url);
     } else if (grantType === 'refresh_token') {
-      return this.handleRefreshTokenGrant(body, clientInfo, env);
+      return this.handleRefreshTokenGrant(body, clientInfo, env, url);
     } else {
       return this.createErrorResponse('unsupported_grant_type', 'Grant type not supported');
     }
@@ -1482,9 +1745,10 @@ class OAuthProviderImpl {
    * @param body - The parsed request body
    * @param clientInfo - The authenticated client information
    * @param env - Cloudflare Worker environment variables
+   * @param url - The token request's URL (this server's origin, for its resources)
    * @returns Response with token data or error
    */
-  private async handleAuthorizationCodeGrant(body: any, clientInfo: ClientInfo, env: any): Promise<Response> {
+  private async handleAuthorizationCodeGrant(body: any, clientInfo: ClientInfo, env: any, url: URL): Promise<Response> {
     console.log('[OAUTH_PROVIDER] Handling authorization_code grant');
     const code = body.code;
     const redirectUri = body.redirect_uri;
@@ -1558,6 +1822,11 @@ class OAuthProviderImpl {
     if (calculatedChallenge !== grantData.codeChallenge) {
       return this.createErrorResponse('invalid_grant', 'Invalid PKCE code_verifier');
     }
+
+    // Local modification (dOAuth): the resources the access token is for (RFC 8707 §2.2). A refusal
+    // leaves the code unused, so the client may try again within its 10 minutes.
+    const binding = this.tokenAudience(url, grantData, clientInfo, body.resource);
+    if (binding instanceof Response) return binding;
 
     // Code is valid - generate tokens. Local modification (dOAuth): the grant's refresh tokens carry a
     // MAC under a key of its own, so each one is recognized after it is rotated out (mintRefreshToken)
@@ -1665,6 +1934,7 @@ class OAuthProviderImpl {
     grantData.refreshTokenWrappedKey = refreshTokenWrappedKey;
     grantData.previousRefreshTokenId = undefined; // No previous token for first use
     grantData.previousRefreshTokenWrappedKey = undefined; // No previous token for first use
+    grantData.audience = binding.grantAudience; // Local modification (dOAuth): see tokenAudience
 
     // Access token with denormalized grant information
     const accessTokenData: Token = {
@@ -1674,6 +1944,7 @@ class OAuthProviderImpl {
       createdAt: now,
       expiresAt: accessTokenExpiresAt,
       wrappedEncryptionKey: accessTokenWrappedKey,
+      audience: binding.audience,
       grant: {
         clientId: grantData.clientId,
         scope: grantData.scope,
@@ -1733,9 +2004,10 @@ class OAuthProviderImpl {
    * @param body - The parsed request body
    * @param clientInfo - The authenticated client information
    * @param env - Cloudflare Worker environment variables
+   * @param url - The token request's URL (this server's origin, for its resources)
    * @returns Response with token data or error
    */
-  private async handleRefreshTokenGrant(body: any, clientInfo: ClientInfo, env: any): Promise<Response> {
+  private async handleRefreshTokenGrant(body: any, clientInfo: ClientInfo, env: any, url: URL): Promise<Response> {
     console.log('[OAUTH_PROVIDER] Handling refresh_token grant');
     // Local modification (dOAuth, run-1 audit lead 5): the store writes the rotated grant back
     // only if no other request changed it since this one read it. If one did, read it again: a
@@ -1743,7 +2015,7 @@ class OAuthProviderImpl {
     // a concurrent refresh with the same token has left this token as the previous one, which
     // still works.
     for (let attempt = 1; attempt <= MAX_REFRESH_ATTEMPTS; attempt++) {
-      const response = await this.refreshTokenGrantAttempt(body, clientInfo, env);
+      const response = await this.refreshTokenGrantAttempt(body, clientInfo, env, url);
       if (response !== GRANT_CHANGED) return response;
       console.warn('[OAUTH_PROVIDER] Grant changed during refresh, reading it again:', { attempt });
     }
@@ -1757,7 +2029,8 @@ class OAuthProviderImpl {
   private async refreshTokenGrantAttempt(
     body: any,
     clientInfo: ClientInfo,
-    env: any
+    env: any,
+    url: URL
   ): Promise<Response | typeof GRANT_CHANGED> {
     const refreshToken = body.refresh_token;
 
@@ -1837,6 +2110,11 @@ class OAuthProviderImpl {
       console.warn('[OAUTH_PROVIDER] Refused refresh of a grant issued before the cutoff:', { userId: shortUserId(userId), grantId });
       return this.createErrorResponse('invalid_grant', 'This grant predates the current login rules; log in again');
     }
+
+    // Local modification (dOAuth): the resources the access token is for, which may narrow but never
+    // widen the grant's (RFC 8707 §2.2). A refusal leaves the refresh token as it was.
+    const binding = this.tokenAudience(url, grantData, clientInfo, body.resource);
+    if (binding instanceof Response) return binding;
 
     // Generate new access token with embedded user and grant IDs
     const accessTokenSecret = generateRandomString(TOKEN_LENGTH);
@@ -1976,6 +2254,7 @@ class OAuthProviderImpl {
     // The newly-generated token becomes the new "current" token.
     grantData.refreshTokenId = newRefreshTokenId;
     grantData.refreshTokenWrappedKey = newRefreshTokenWrappedKey;
+    grantData.audience = binding.grantAudience; // Local modification (dOAuth): see tokenAudience
 
     // New access token with denormalized grant information
     const accessTokenData: Token = {
@@ -1985,6 +2264,7 @@ class OAuthProviderImpl {
       createdAt: now,
       expiresAt: accessTokenExpiresAt,
       wrappedEncryptionKey: accessTokenWrappedKey,
+      audience: binding.audience,
       grant: {
         clientId: grantData.clientId,
         scope: grantData.scope,
@@ -2249,11 +2529,12 @@ class OAuthProviderImpl {
       // RFC 7591 §3.2.1 lets the server replace requested metadata: a redirect URI the protocol's
       // rule refuses is dropped, the rest are registered, and the response lists only what was kept
       // (the owner's decision, 2026-11-21; Cursor, for one, registers an app scheme next to https
-      // and loopback URIs). Only when none is left is the registration refused (§3.2.2).
-      const acceptedRedirectUris = redirectUris.filter((uri) => !redirectUriProblem(uri));
+      // and loopback URIs). Only when none is left is the registration refused (§3.2.2). Local
+      // modification (dOAuth, 2026-12-12): so is one on a host the allowedRedirectHosts option leaves out.
+      const acceptedRedirectUris = redirectUris.filter((uri) => !this.redirectUriRefusal(uri));
       if (acceptedRedirectUris.length === 0) {
         const uri = redirectUris[0];
-        return this.createErrorResponse('invalid_redirect_uri', `${redirectUriProblem(uri)}: ${uri}`);
+        return this.createErrorResponse('invalid_redirect_uri', `${this.redirectUriRefusal(uri)}: ${uri}`);
       }
       droppedRedirectUris = redirectUris.length - acceptedRedirectUris.length;
 
@@ -2382,6 +2663,16 @@ class OAuthProviderImpl {
     const now = Math.floor(Date.now() / 1000);
     if (tokenData.expiresAt < now) {
       return invalidToken('Access token expired');
+    }
+
+    // Local modification (dOAuth, 2026-12-12): only a token issued for one of this server's resources.
+    // The MCP authorization spec (2025-11-25, "Token Handling"): "MCP servers MUST validate that access
+    // tokens were issued specifically for them as the intended audience, according to RFC 8707
+    // Section 2", and "Invalid or expired tokens MUST receive a HTTP 401 response". A token from before
+    // resource binding has no audience: refused, and its client refreshes (see tokenAudience).
+    if (!this.isOwnAudience(requestUrl, tokenData.audience)) {
+      console.log('[OAUTH_PROVIDER] Access token not issued for this server:', { userId: shortUserId(userId), grantId, hasAudience: Array.isArray(tokenData.audience) });
+      return invalidToken('The access token was not issued for this resource');
     }
 
     // Unwrap the encryption key using the access token
@@ -2557,6 +2848,44 @@ export function redirectUriMatches(registered: string, requested: string): boole
   const b = LOOPBACK_URI.exec(requested);
   if (!a || !b) return false;
   return a[1].toLowerCase() === b[1].toLowerCase() && (a[2] ?? '') === (b[2] ?? '');
+}
+
+/**
+ * Local modification (dOAuth, 2026-12-12): a resource identifier in the one form this server compares
+ * and stores. RFC 8707 §2: "Its value MUST be an absolute URI, as specified by Section 4.3 of
+ * [RFC3986]. The URI MUST NOT include a fragment component." The scheme and host are lowercased, a
+ * default port is dropped, dot segments are removed, and a path that is only "/" is left out: equivalent
+ * URIs by RFC 3986 §6.2.2 and §6.2.3. The MCP authorization spec ("Canonical Server URI"): "While the
+ * canonical form uses lowercase scheme and host components, implementations SHOULD accept uppercase
+ * scheme and host components", and "implementations SHOULD consistently use the form without the
+ * trailing slash". Any other trailing slash is kept: `/mcp/` is not `/mcp`.
+ * @returns The identifier, or null when `value` is not an absolute URI with an authority, or has a fragment
+ */
+export function canonicalResource(value: string): string | null {
+  if (typeof value !== 'string' || value.includes('#') || !/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s]*$/.test(value)) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (!url.host || url.username || url.password) return null;
+  return `${url.protocol}//${url.host}${url.pathname === '/' ? '' : url.pathname}${url.search}`;
+}
+
+/**
+ * Local modification (dOAuth): whether the granted resource `granted` covers the resource `requested`:
+ * the same, or one under its path. RFC 8707 §2's example: an API with the endpoints
+ * "https://apps.example.com/scim/Users" and "https://apps.example.com/scim/Groups", where "The client
+ * would use "https://apps.example.com/scim/" as the resource so that the issued access token is valid
+ * for all the endpoints". Asking for a resource under one granted narrows the grant.
+ */
+function resourceCovers(granted: string, requested: string): boolean {
+  if (granted === requested) return true;
+  if (granted.includes('?')) return false;
+  return requested.startsWith(granted.endsWith('/') ? granted : `${granted}/`);
 }
 
 /** Whether `uri` matches one of the client's registered redirect URIs (see redirectUriMatches) */
@@ -3266,9 +3595,9 @@ class OAuthHelpersImpl implements OAuthHelpers {
       // Exact string match against the registered URIs (RFC 6749 §3.1.2.3, RFC 9700 §4.1.3), except
       // for the port of a loopback redirect (see redirectUriMatches)
       if (!isRegisteredRedirectUri(clientInfo, redirectUri)) {
-        // Registration drops a URI the protocol's rule refuses, so say why, rather than leave the
-        // client to register it again
-        const problem = redirectUriProblem(redirectUri);
+        // Registration drops a URI the protocol's rule (or this server's hosts) refuses, so say why,
+        // rather than leave the client to register it again
+        const problem = this.provider.redirectUriRefusal(redirectUri);
         throw new AuthRequestError(
           'invalid_request',
           problem
@@ -3289,6 +3618,13 @@ class OAuthHelpersImpl implements OAuthHelpers {
         'invalid_request',
         `This client's redirect_uri is no longer accepted (${uriProblem}). Register the client again.`
       );
+    }
+    // Local modification (dOAuth, 2026-12-12): a server that serves only its own applications
+    // (allowedRedirectHosts) refuses a client whose redirect URI is on another host, whatever server
+    // registered it: the token store is shared
+    const hostProblem = this.provider.redirectHostProblem(redirectUri);
+    if (hostProblem) {
+      throw new AuthRequestError('invalid_request', `This server signs users in only for the applications it serves (${hostProblem}).`);
     }
 
     // RFC 6749 §4.1.2.1 would send the errors below back to the redirect URI. Matching the
@@ -3319,6 +3655,16 @@ class OAuthHelpersImpl implements OAuthHelpers {
       }
     }
 
+    // Local modification (dOAuth, 2026-12-12): Resource Indicators (RFC 8707 §2.1). Every `resource`
+    // must be one of this server's (invalid_target otherwise, shown like the errors above); none binds
+    // the grant to this server's default resource. The MCP authorization spec requires MCP clients to
+    // send it ("Resource Parameter Implementation"); other clients may leave it out.
+    const checked = this.provider.checkResources(url, url.searchParams.getAll('resource'));
+    if ('problem' in checked) {
+      throw new AuthRequestError('invalid_target', checked.problem);
+    }
+    const resource = checked.resources.length > 0 ? checked.resources : [this.provider.defaultResource(url)];
+
     return {
       responseType,
       clientId,
@@ -3327,6 +3673,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
       state,
       codeChallenge,
       codeChallengeMethod,
+      resource,
     };
   }
 
@@ -3361,11 +3708,24 @@ class OAuthHelpersImpl implements OAuthHelpers {
     if (redirectUriProblem(redirectUri)) {
       throw new Error('completeAuthorization: redirect URI is not accepted by the protocol rule');
     }
+    if (this.provider.redirectHostProblem(redirectUri)) {
+      throw new Error('completeAuthorization: redirect URI is not on a host this server serves');
+    }
     if (responseType !== 'code' && !(responseType === 'token' && this.provider.options.allowImplicitFlow)) {
       throw new Error('completeAuthorization: unsupported response type');
     }
     if (!(clientInfo.responseTypes ?? ['code']).includes(responseType)) {
       throw new Error('completeAuthorization: response type not registered for this client');
+    }
+    // Local modification (dOAuth, 2026-12-12): the resources the grant is for (RFC 8707 §2.1), as
+    // parseAuthRequest checked them. A request without them (parsed before resource binding) makes a
+    // grant without resources, which its code exchange binds (see tokenAudience).
+    const audience = options.request.resource;
+    if (
+      audience !== undefined &&
+      !(Array.isArray(audience) && audience.length > 0 && audience.every((r) => typeof r === 'string' && this.provider.isResourcePath(r)))
+    ) {
+      throw new Error("completeAuthorization: resource is not one of this server's");
     }
 
     // Generate a unique grant ID
@@ -3403,6 +3763,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
         metadata: options.metadata,
         encryptedProps: encryptedData,
         createdAt: now,
+        audience,
       };
 
       // Store the grant, keyed by the user ID and the grant ID
@@ -3417,6 +3778,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
         createdAt: now,
         expiresAt: accessTokenExpiresAt,
         wrappedEncryptionKey: accessTokenWrappedKey,
+        audience,
         grant: {
           clientId: options.request.clientId,
           scope: options.scope,
@@ -3473,6 +3835,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
         codeChallengeMethod: options.request.codeChallengeMethod,
         // So /token can check that a redirect_uri it receives is this one
         redirectUri: options.request.redirectUri,
+        audience,
       };
 
       // Store the grant, keyed by the user ID and the grant ID, with a 10-minute TTL (removed when
@@ -3660,9 +4023,11 @@ class OAuthHelpersImpl implements OAuthHelpers {
   /**
    * Validates an access token and decrypts its props (same checks as handleApiRequest)
    * @param token - The bearer access token (`userId:grantId:secret`)
-   * @returns The validated token details, or null if the token is malformed, unknown or expired
+   * @param requestUrl - The URL of the request that carried the token, for this server's resources
+   * @returns The validated token details, or null if the token is malformed, unknown, expired, or (local
+   * modification, dOAuth) not issued for one of this server's resources (RFC 8707)
    */
-  async unwrapToken(token: string): Promise<UnwrappedToken | null> {
+  async unwrapToken(token: string, requestUrl: string | URL): Promise<UnwrappedToken | null> {
     const tokenParts = token.split(':');
     if (tokenParts.length !== 3 || !tokenParts[0] || !tokenParts[1] || !tokenParts[2]) {
       return null;
@@ -3681,6 +4046,9 @@ class OAuthHelpersImpl implements OAuthHelpers {
     if (tokenData.expiresAt < now) {
       return null;
     }
+    if (!this.provider.isOwnAudience(new URL(requestUrl), tokenData.audience)) {
+      return null;
+    }
 
     const encryptionKey = await unwrapKeyWithToken(token, tokenData.wrappedEncryptionKey);
     const props = await decryptProps(encryptionKey, tokenData.grant.encryptedProps);
@@ -3691,6 +4059,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
       clientId: tokenData.grant.clientId,
       scope: tokenData.grant.scope,
       expiresAt: tokenData.expiresAt,
+      audience: tokenData.audience!,
       props,
     };
   }
