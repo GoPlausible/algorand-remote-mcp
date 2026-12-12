@@ -20,7 +20,14 @@ This is a **remote MCP** implementation running on Cloudflare Workers with:
 
 **Prerequisites:** Node.js v16+, an OAuth account (Google, GitHub, Twitter, or LinkedIn)
 
-Add to your MCP client configuration:
+The server has two addresses, one per MCP transport, behind the same sign-in and with the same tools:
+
+| Transport | URL |
+|---|---|
+| [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http) (MCP 2025-11-25) | `https://algorandmcp.goplausible.xyz/mcp` |
+| [HTTP+SSE](https://modelcontextprotocol.io/specification/2024-11-05/basic/transports#http-with-sse) (MCP 2024-11-05) | `https://algorandmcp.goplausible.xyz/sse` |
+
+Use `/mcp` with clients that support Streamable HTTP, and `/sse` with older ones. A client that connects to remote servers itself takes the URL as it is; any other can go through `mcp-remote`:
 
 ```json
 {
@@ -29,12 +36,14 @@ Add to your MCP client configuration:
       "command": "npx",
       "args": [
         "mcp-remote",
-        "https://algorandmcp.goplausible.xyz/sse"
+        "https://algorandmcp.goplausible.xyz/mcp"
       ]
     }
   }
 }
 ```
+
+The client signs in with [dOAuth](https://doauth.org) (OAuth 2.1 with PKCE) on the first connection. It finds the authorization server from the server's Protected Resource Metadata ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)), at `https://algorandmcp.goplausible.xyz/.well-known/oauth-protected-resource/mcp` (and `/sse`).
 
 Restart your LLM agent and prompt:
 ```

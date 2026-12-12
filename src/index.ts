@@ -280,10 +280,17 @@ export class AlgorandRemoteMCP extends McpAgent<Env, State, Props> {
 // };
 
 export default new OAuthProvider({
-	apiHandler: AlgorandRemoteMCP.mount("/sse", {
-		binding: "AlgorandRemoteMCP",
-	}) as any,
-	apiRoute: "/sse",
+	// Two MCP transports to the same agent, behind the same dOAuth login (the owner, 2026-12-12): the
+	// HTTP+SSE transport of MCP 2024-11-05 at /sse, as before, and Streamable HTTP (MCP 2025-11-25) at
+	// /mcp. Each session is one AlgorandRemoteMCP object, named by its transport and session ID.
+	apiHandlers: {
+		"/sse": AlgorandRemoteMCP.mount("/sse", {
+			binding: "AlgorandRemoteMCP",
+		}) as any,
+		"/mcp": AlgorandRemoteMCP.serve("/mcp", {
+			binding: "AlgorandRemoteMCP",
+		}) as any,
+	},
 	authorizeEndpoint: "/authorize",
 	clientRegistrationEndpoint: "/register",
 	defaultHandler: OauthHandler as any,
@@ -293,4 +300,11 @@ export default new OAuthProvider({
 	clientRedirectParams: (_props, request) => ({
 		client: request.state ? request.clientId : undefined,
 	}),
+	// OAuth 2.0 Protected Resource Metadata (RFC 9728), which the MCP authorization spec (2025-11-25)
+	// requires of MCP servers: /.well-known/oauth-protected-resource/sse and /mcp for the two
+	// endpoints, /.well-known/oauth-protected-resource for the origin, and resource_metadata in every
+	// 401. It names this server's own authorization server (the dOAuth protocol's shared token store).
+	protectedResourceMetadata: {
+		resourceName: "Algorand Remote MCP",
+	},
 });

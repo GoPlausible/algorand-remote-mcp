@@ -15,6 +15,8 @@ import {
 	LOGIN_COOKIE,
 	LOGIN_KEY_PREFIX,
 	type PendingLogin,
+	type RateLimiter,
+	authorizeRateLimited,
 	clearPendingCookie,
 	fetchUpstreamAuthToken,
 	generatePendingValue,
@@ -33,6 +35,7 @@ import {
 // Extend the Env type to include our OAuth configuration
 interface OAuthEnv {
 	PENDING_LOGINS: DurableObjectNamespace<PendingLogins>; // Pending login steps, one object each
+	AUTHORIZE_RATE_LIMITER?: RateLimiter; // GET and POST /authorize per address (authorizeRateLimited)
 	OAUTH_PROVIDER: OAuthHelpers;
 	OAUTH_DB: D1Database; // the token store's D1 database (clients, grants, tokens)
 	COOKIE_ENCRYPTION_KEY: string;
@@ -91,6 +94,8 @@ function clearLegacyCookies(request: Request, headers: Headers): void {
  */
 app.get("/authorize", async (c) => {
 	console.log("[OAUTH_HANDLER] Received OAuth authorization request");
+	const limited = await authorizeRateLimited(c.env.AUTHORIZE_RATE_LIMITER, c.req.raw);
+	if (limited) return limited;
 
 	let authReqInfo: AuthRequest;
 	try {
@@ -140,6 +145,8 @@ app.get("/authorize", async (c) => {
  * form submitted from another site can't skip the dialog. Then sends the user to the provider.
  */
 app.post("/authorize", async (c) => {
+	const limited = await authorizeRateLimited(c.env.AUTHORIZE_RATE_LIMITER, c.req.raw);
+	if (limited) return limited;
 	const formData = await c.req.formData();
 	const provider = formData.get("provider");
 	console.log(`[OAUTH_HANDLER] Selected provider: ${provider}`);
@@ -511,7 +518,8 @@ app.all("/logout", async (c) => {
 	const authHeader = c.req.header("authorization") || "";
 	const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
 	if (!token) {
-		return invalidToken("Missing bearer access token");
+		// No credentials: the challenge alone, with no error code or other error information (RFC 6750 §3.1)
+		return c.body(null, 401, { "WWW-Authenticate": 'Bearer realm="OAuth"' });
 	}
 
 	const session = await c.env.OAUTH_PROVIDER.unwrapToken(token);

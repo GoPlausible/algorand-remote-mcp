@@ -397,7 +397,8 @@ describe("C4: /logout", () => {
 				method,
 			);
 			expect(res.status).toBe(401);
-			expect(res.headers.get("WWW-Authenticate")).toContain("invalid_token");
+			// No credentials: the challenge alone, with no error code (RFC 6750 §3.1)
+			expect(res.headers.get("WWW-Authenticate")).toBe('Bearer realm="OAuth"');
 		}
 		expect([...oauthRecords(env).keys()].sort()).toEqual(before);
 	});

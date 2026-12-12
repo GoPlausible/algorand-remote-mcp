@@ -212,6 +212,17 @@ export interface OAuthProviderOptions {
   storeCleanup?: StoreCleanupPolicy;
 
   /**
+   * Local modification (dOAuth): OAuth 2.0 Protected Resource Metadata (RFC 9728), which the MCP
+   * authorization spec (2025-11-25, "Authorization Server Location") requires of MCP servers. When
+   * set, the provider serves a metadata document for each API route given as a path, at the URL
+   * RFC 9728 §3.1 forms from it (`/.well-known/oauth-protected-resource/sse` for the resource
+   * `https://<host>/sse`), and one for the whole origin at `/.well-known/oauth-protected-resource`.
+   * Each names this server's authorization server, and every 401 from an API route carries the
+   * matching `resource_metadata` in its WWW-Authenticate (RFC 9728 §5.1). Unset means none.
+   */
+  protectedResourceMetadata?: ProtectedResourceMetadataOptions;
+
+  /**
    * Optional callback function that is called during token exchange.
    * This allows updating the props stored in both the access token and the grant.
    * For example, if the application itself is also a client to some other OAuth API,
@@ -236,6 +247,18 @@ export interface OAuthProviderOptions {
     status: number;
     headers: Record<string, string>;
   }) => Response | void;
+}
+
+/**
+ * Local modification (dOAuth): the optional values of the Protected Resource Metadata documents
+ * (RFC 9728 §2). `resource`, `authorization_servers` and `bearer_methods_supported` are set by the
+ * provider; `scopes_supported` comes from the `scopesSupported` option, when it is set.
+ */
+export interface ProtectedResourceMetadataOptions {
+  /** RFC 9728 §2 `resource_name`: the protected resource's name, for display to the end user */
+  resourceName?: string;
+  /** RFC 9728 §2 `resource_documentation`: a page of information for developers */
+  resourceDocumentation?: string;
 }
 
 // Using ExportedHandler from Cloudflare Workers Types for both API and default handlers
@@ -555,15 +578,26 @@ export interface Grant {
   refreshTokenWrappedKey?: string;
 
   /**
-   * The hash of the previous refresh token associated with this grant
-   * This token is still valid until the new token is first used
+   * The hash of the previous refresh token associated with this grant. Local modification (dOAuth):
+   * for a public client's grant, the token rotated out last, no longer valid and kept only to
+   * recognize it if it comes back (refresh token rotation, OAuth 2.1 §4.3.1); for a confidential
+   * client's grant, still valid until the new token is first used
    */
   previousRefreshTokenId?: string;
 
   /**
-   * Wrapped encryption key for the previous refresh token
+   * Wrapped encryption key for the previous refresh token (confidential clients only; see above)
    */
   previousRefreshTokenWrappedKey?: string;
+
+  /**
+   * Local modification (dOAuth): a random key, kept only in the grant, under which every refresh
+   * token issued for it carries a MAC (mintRefreshToken). It lets the server recognize any refresh
+   * token of the grant after it has been rotated out: the "information about the relationship"
+   * refresh token rotation keeps (OAuth 2.1 §4.3.1, RFC 9700 §4.14.2). Absent from grants whose
+   * tokens were all issued before 2026-12-12.
+   */
+  refreshTokenFamilyKey?: string;
 
   /**
    * The hash of the authorization code associated with this grant
@@ -922,6 +956,7 @@ class OAuthProviderImpl {
       if (
         this.isApiRequest(url) ||
         url.pathname === '/.well-known/oauth-authorization-server' ||
+        this.protectedResourceFor(url) !== null ||
         this.isTokenEndpoint(url) ||
         (this.options.clientRegistrationEndpoint && this.isClientRegistrationEndpoint(url))
       ) {
@@ -945,7 +980,15 @@ class OAuthProviderImpl {
       return this.addCorsHeaders(response, request);
     }
 
-    // Handle token endpoint (including revocation)
+    // Local modification (dOAuth): Protected Resource Metadata (RFC 9728), when configured
+    const resource = this.protectedResourceFor(url);
+    if (resource !== null) {
+      console.log('[OAUTH_PROVIDER] Handling protected resource metadata request');
+      return this.addCorsHeaders(this.handleProtectedResourceMetadata(url, resource), request);
+    }
+
+    // Handle token endpoint (including revocation). Local modification (dOAuth): every answer is
+    // marked no-store (RFC 6749 §5.1), errors too (RFC 6749 §5.2's example)
     if (this.isTokenEndpoint(url)) {
       console.log('[OAUTH_PROVIDER] Handling token endpoint request');
       const parsed = await this.parseTokenEndpointRequest(request, env);
@@ -954,7 +997,7 @@ class OAuthProviderImpl {
         : { grantType: parsed.body?.grant_type, isRevocationRequest: parsed.isRevocationRequest, clientId: parsed.clientInfo?.clientId });
       // If parsing failed, return the error response
       if (parsed instanceof Response) {
-        return this.addCorsHeaders(parsed, request);
+        return this.addCorsHeaders(withNoStore(parsed), request);
       }
 
       let response: Response;
@@ -964,14 +1007,15 @@ class OAuthProviderImpl {
         response = await this.handleTokenRequest(parsed.body, parsed.clientInfo, env);
       }
 
-      return this.addCorsHeaders(response, request);
+      return this.addCorsHeaders(withNoStore(response), request);
     }
 
-    // Handle client registration endpoint
+    // Handle client registration endpoint. Local modification (dOAuth): no-store, as the answer can
+    // carry a client secret (RFC 6749 §5.1; RFC 7591 §3.2.1's example)
     if (this.options.clientRegistrationEndpoint && this.isClientRegistrationEndpoint(url)) {
       console.log('[OAUTH_PROVIDER] Handling client registration request');
       const response = await this.handleClientRegistration(request, env);
-      return this.addCorsHeaders(response, request);
+      return this.addCorsHeaders(withNoStore(response), request);
     }
 
     // Check if it's an API request
@@ -1056,6 +1100,66 @@ class OAuthProviderImpl {
   }
 
   /**
+   * Local modification (dOAuth): an API route's path, as the path of its protected resource; null
+   * when the route is a full URL on another host than `url`'s. The path `/` stands for the origin.
+   */
+  private routeResourcePath(route: string, url: URL): string | null {
+    let path: string;
+    if (this.isPath(route)) {
+      path = route;
+    } else {
+      const routeUrl = new URL(route);
+      if (routeUrl.hostname !== url.hostname) return null;
+      path = routeUrl.pathname;
+    }
+    return path === '/' ? '' : path;
+  }
+
+  /**
+   * Local modification (dOAuth): which protected resource's metadata `url` asks for, by RFC 9728
+   * §3.1's well-known URL: '' for the origin, an API route's path for that route; null when it asks
+   * for none, or the protectedResourceMetadata option is unset
+   */
+  private protectedResourceFor(url: URL): string | null {
+    if (!this.options.protectedResourceMetadata) return null;
+    if (url.pathname === PROTECTED_RESOURCE_WELL_KNOWN) return '';
+    for (const [route] of this.typedApiHandlers) {
+      const path = this.routeResourcePath(route, url);
+      if (path && url.pathname === `${PROTECTED_RESOURCE_WELL_KNOWN}${path}`) return path;
+    }
+    return null;
+  }
+
+  /**
+   * Local modification (dOAuth): the URL of the metadata of the protected resource that the API
+   * request `url` addresses (the API route it matched), for `resource_metadata` in a 401 (RFC 9728
+   * §5.1); null when the protectedResourceMetadata option is unset
+   */
+  private resourceMetadataUrl(url: URL): string | null {
+    if (!this.options.protectedResourceMetadata) return null;
+    const route = this.typedApiHandlers.find(([route]) => this.matchApiRoute(url, route))?.[0];
+    const path = route === undefined ? '' : (this.routeResourcePath(route, url) ?? '');
+    return `${url.origin}${PROTECTED_RESOURCE_WELL_KNOWN}${path}`;
+  }
+
+  /**
+   * Local modification (dOAuth): the WWW-Authenticate challenge of an API route's 401 (RFC 6750 §3).
+   * Without `error`, for a request with no credentials: RFC 6750 §3.1, "If the request lacks any
+   * authentication information …, the resource server SHOULD NOT include an error code or other
+   * error information". With `resource_metadata` when Protected Resource Metadata is served.
+   */
+  private bearerChallenge(url: URL, error?: { code: string; description?: string }): string {
+    const params = ['realm="OAuth"'];
+    if (error) {
+      params.push(`error="${error.code}"`);
+      if (error.description) params.push(`error_description="${error.description}"`);
+    }
+    const metadataUrl = this.resourceMetadataUrl(url);
+    if (metadataUrl) params.push(`resource_metadata="${metadataUrl}"`);
+    return `Bearer ${params.join(', ')}`;
+  }
+
+  /**
    * Checks if a URL matches the configured client registration endpoint
    * @param url - The URL to check
    * @returns True if the URL matches the client registration endpoint
@@ -1105,12 +1209,31 @@ class OAuthProviderImpl {
     let clientId = '';
     let clientSecret = '';
 
-    if (authHeader && authHeader.startsWith('Basic ')) {
-      // Basic auth
-      const credentials = atob(authHeader.substring(6));
-      const [id, secret] = credentials.split(':', 2);
-      clientId = decodeURIComponent(id);
-      clientSecret = decodeURIComponent(secret || '');
+    // Local modification (dOAuth): RFC 6749 §5.2, invalid_client: "If the client attempted to
+    // authenticate via the "Authorization" request header field, the authorization server MUST
+    // respond with an HTTP 401 (Unauthorized) status code and include the "WWW-Authenticate"
+    // response header field matching the authentication scheme used by the client."
+    const usedBasic = !!authHeader && authHeader.startsWith('Basic ');
+    const invalidClient = (description: string) =>
+      this.createErrorResponse(
+        'invalid_client',
+        description,
+        401,
+        usedBasic ? { 'WWW-Authenticate': 'Basic realm="OAuth"' } : {}
+      );
+
+    if (usedBasic) {
+      // Basic auth (RFC 6749 §2.3.1: the client ID and secret are form-urlencoded, then joined)
+      try {
+        const credentials = atob(authHeader!.substring(6));
+        const separator = credentials.indexOf(':');
+        if (separator < 0) throw new Error('no separator');
+        clientId = decodeURIComponent(credentials.slice(0, separator));
+        clientSecret = decodeURIComponent(credentials.slice(separator + 1));
+      } catch {
+        // Not base64, no colon, or a bad percent-encoding: an authentication that failed, not a crash
+        return invalidClient('Client authentication failed: malformed HTTP Basic credentials');
+      }
     } else {
       // Form parameters
       clientId = body.client_id;
@@ -1118,14 +1241,14 @@ class OAuthProviderImpl {
     }
 
     if (!clientId) {
-      return this.createErrorResponse('invalid_client', 'Client ID is required', 401);
+      return invalidClient('Client ID is required');
     }
 
     // Verify client exists
     console.log(`[OAUTH_PROVIDER] Looking up client ID: ${clientId}`);
     const clientInfo = await this.getClient(env, clientId);
     if (!clientInfo) {
-      return this.createErrorResponse('invalid_client', 'Client not found', 401);
+      return invalidClient('Client not found');
     }
 
     // Determine authentication requirements based on token endpoint auth method
@@ -1134,21 +1257,17 @@ class OAuthProviderImpl {
     // For confidential clients, validate the secret
     if (!isPublicClient) {
       if (!clientSecret) {
-        return this.createErrorResponse('invalid_client', 'Client authentication failed: missing client_secret', 401);
+        return invalidClient('Client authentication failed: missing client_secret');
       }
 
       // Verify the client secret matches
       if (!clientInfo.clientSecret) {
-        return this.createErrorResponse(
-          'invalid_client',
-          'Client authentication failed: client has no registered secret',
-          401
-        );
+        return invalidClient('Client authentication failed: client has no registered secret');
       }
 
       const providedSecretHash = await hashSecret(clientSecret);
       if (providedSecretHash !== clientInfo.clientSecret) {
-        return this.createErrorResponse('invalid_client', 'Client authentication failed: invalid client_secret', 401);
+        return invalidClient('Client authentication failed: invalid client_secret');
       }
     }
 
@@ -1313,6 +1432,30 @@ class OAuthProviderImpl {
   }
 
   /**
+   * Local modification (dOAuth): a Protected Resource Metadata document (RFC 9728 §2, §3.2)
+   * @param requestUrl - The URL of the incoming request
+   * @param path - The protected resource's path ('' for the origin), from protectedResourceFor
+   */
+  private handleProtectedResourceMetadata(requestUrl: URL, path: string): Response {
+    const options = this.options.protectedResourceMetadata!;
+    const metadata = {
+      // RFC 9728 §3.3: identical to the resource identifier the well-known URL was formed from
+      resource: `${requestUrl.origin}${path}`,
+      // This server's own authorization server: the issuer of handleMetadataDiscovery's document
+      authorization_servers: [new URL(this.getFullEndpointUrl(this.options.tokenEndpoint, requestUrl)).origin],
+      // handleApiRequest reads the access token from the Authorization header only (RFC 6750 §2.1)
+      bearer_methods_supported: ['header'],
+      scopes_supported: this.options.scopesSupported,
+      resource_name: options.resourceName,
+      resource_documentation: options.resourceDocumentation,
+    };
+
+    return new Response(JSON.stringify(metadata), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  /**
    * Handles client authentication and token issuance via the token endpoint
    * Supports authorization_code and refresh_token grant types
    * @param body - The parsed request body
@@ -1416,12 +1559,13 @@ class OAuthProviderImpl {
       return this.createErrorResponse('invalid_grant', 'Invalid PKCE code_verifier');
     }
 
-    // Code is valid - generate tokens
+    // Code is valid - generate tokens. Local modification (dOAuth): the grant's refresh tokens carry a
+    // MAC under a key of its own, so each one is recognized after it is rotated out (mintRefreshToken)
     const accessTokenSecret = generateRandomString(TOKEN_LENGTH);
-    const refreshTokenSecret = generateRandomString(TOKEN_LENGTH);
+    grantData.refreshTokenFamilyKey = generateRefreshTokenFamilyKey();
 
     const accessToken = `${userId}:${grantId}:${accessTokenSecret}`;
-    const refreshToken = `${userId}:${grantId}:${refreshTokenSecret}`;
+    const refreshToken = await mintRefreshToken(userId, grantId, grantData.refreshTokenFamilyKey);
 
     // Use WebCrypto to generate token IDs from the full token strings
     const accessTokenId = await generateTokenId(accessToken);
@@ -1645,17 +1789,44 @@ class OAuthProviderImpl {
       previousRefreshTokenId: grantData.previousRefreshTokenId,
     };
 
-    // Check if the provided token matches either the current or previous refresh token
+    // Check if the provided token matches either the current or previous refresh token, or (local
+    // modification, dOAuth) is another refresh token issued for this grant and rotated out since
     const isCurrentToken = grantData.refreshTokenId === providedTokenHash;
     const isPreviousToken = grantData.previousRefreshTokenId === providedTokenHash;
 
-    if (!isCurrentToken && !isPreviousToken) {
+    if (!isCurrentToken && !isPreviousToken && !(await isRefreshTokenOfGrant(grantData, refreshToken))) {
       return this.createErrorResponse('invalid_grant', 'Invalid refresh token');
     }
 
     // Verify client ID matches
     if (grantData.clientId !== clientInfo.clientId) {
       return this.createErrorResponse('invalid_grant', 'Client ID mismatch');
+    }
+
+    // Local modification (dOAuth, 2026-12-12): refresh token rotation for public clients. OAuth 2.1
+    // (draft 17) §4.3.1, as RFC 9700 §4.14.2: "Authorization servers MUST utilize one of these methods
+    // to detect refresh token replay by malicious actors for public clients"; with rotation, "The
+    // previous refresh token is invalidated, but information about the relationship is retained by the
+    // authorization server. If a refresh token is compromised and subsequently used by both the
+    // attacker and the legitimate client, one of them will present an invalidated refresh token, which
+    // will inform the authorization server of the breach. The authorization server cannot determine
+    // which party submitted the invalid refresh token, but it will revoke the active refresh token as
+    // well as the access authorization grant associated with it." (RFC 9700's sentence ends at "the
+    // active refresh token".) The MCP authorization spec ("Token Theft") requires this rotation for
+    // public clients. The other method, sender-constrained tokens (DPoP, mTLS), is not implemented. A
+    // confidential client authenticates at every refresh, so its previous token stays valid until the
+    // new one is used, as below.
+    const isPublicClient = clientInfo.tokenEndpointAuthMethod === 'none';
+    if (!isCurrentToken) {
+      if (isPublicClient) {
+        await store.revokeGrant(userId, grantId);
+        console.warn('[OAUTH_PROVIDER] A rotated-out refresh token was presented again: grant revoked:', { userId: shortUserId(userId), grantId, clientId: clientInfo.clientId });
+        return this.createErrorResponse('invalid_grant', 'Refresh token already used; the grant is revoked');
+      }
+      // An older token, or a previous one kept without its key (rotated out while the client was public)
+      if (!isPreviousToken || !grantData.previousRefreshTokenWrappedKey) {
+        return this.createErrorResponse('invalid_grant', 'Invalid refresh token');
+      }
     }
 
     // Local modification (dOAuth): refuse, and delete, grants issued before the cutoff. A grant
@@ -1672,9 +1843,12 @@ class OAuthProviderImpl {
     const newAccessToken = `${userId}:${grantId}:${accessTokenSecret}`;
     const accessTokenId = await generateTokenId(newAccessToken);
 
-    // Always issue a new refresh token with each use
-    const refreshTokenSecret = generateRandomString(TOKEN_LENGTH);
-    const newRefreshToken = `${userId}:${grantId}:${refreshTokenSecret}`;
+    // Always issue a new refresh token with each use (local modification, dOAuth: tagged under the
+    // grant's family key, which a grant from before gets now; see mintRefreshToken)
+    if (!grantData.refreshTokenFamilyKey) {
+      grantData.refreshTokenFamilyKey = generateRefreshTokenFamilyKey();
+    }
+    const newRefreshToken = await mintRefreshToken(userId, grantId, grantData.refreshTokenFamilyKey);
     const newRefreshTokenId = await generateTokenId(newRefreshToken);
 
     // Define the access token TTL, may be updated by callback if provided
@@ -1777,18 +1951,27 @@ class OAuthProviderImpl {
 
     // Update the grant with the token rotation information
 
-    // The token which the client used this time becomes the "previous" token, so that the client
-    // can always use the same token again next time. This might technically violate OAuth 2.1's
-    // requirement that refresh tokens be single-use. However, this requirement violates the laws
-    // of distributed systems. It's important that the client can always retry when a transient
-    // failure occurs. Under the strict requirement, if the failure occurred after the server
-    // rotated the token but before the client managed to store the updated token, then the client
-    // no longer has any valid refresh token and has effectively lost its grant. That's bad! So
-    // instead, we don't invalidate the old token until the client successfully uses a newer token.
-    // This provides most of the security benefits (tokens still rotate naturally) but without
-    // being inherently unreliable.
-    grantData.previousRefreshTokenId = providedTokenHash;
-    grantData.previousRefreshTokenWrappedKey = wrappedKeyToUse;
+    if (isPublicClient) {
+      // Local modification (dOAuth, 2026-12-12): a public client's token is invalidated here, and only
+      // its hash is kept, to recognize it if it comes back (see above). Its wrapped key is dropped: it
+      // can't be used again. OAuth 2.1 §4.3.3 names the cost: "a failure to deliver the refresh token
+      // response (e.g., due to a network error) can leave the client holding only an invalidated
+      // refresh token, forcing a new authorization flow."
+      grantData.previousRefreshTokenId = providedTokenHash;
+      grantData.previousRefreshTokenWrappedKey = undefined;
+    } else {
+      // A confidential client (upstream's rule, kept for these clients only): the token which the
+      // client used this time becomes the "previous" token, so that the client can always use the
+      // same token again next time. It's important that the client can always retry when a
+      // transient failure occurs. Under the strict requirement, if the failure occurred after the
+      // server rotated the token but before the client managed to store the updated token, then the
+      // client no longer has any valid refresh token and has effectively lost its grant. So instead,
+      // we don't invalidate the old token until the client successfully uses a newer token. OAuth 2.1
+      // §4.3.3 allows it: the server "MAY revoke the old refresh token after issuing a new refresh
+      // token to the client".
+      grantData.previousRefreshTokenId = providedTokenHash;
+      grantData.previousRefreshTokenWrappedKey = wrappedKeyToUse;
+    }
 
     // The newly-generated token becomes the new "current" token.
     grantData.refreshTokenId = newRefreshTokenId;
@@ -2120,13 +2303,19 @@ class OAuthProviderImpl {
       grant_types: clientInfo.grantTypes,
       response_types: clientInfo.responseTypes,
       token_endpoint_auth_method: clientInfo.tokenEndpointAuthMethod,
-      registration_client_uri: `${this.options.clientRegistrationEndpoint}/${clientId}`,
+      // Local modification (dOAuth): no registration_client_uri. It belongs to RFC 7592's client
+      // configuration endpoint, where it comes with a registration_access_token (both REQUIRED, RFC 7592
+      // §3); this server implements neither, and RFC 7591 §3.2.1 doesn't define it.
       client_id_issued_at: clientInfo.registrationDate,
     };
 
     // Only include client_secret for confidential clients
     if (clientSecret) {
       response.client_secret = clientSecret; // Return the original unhashed secret
+      // Local modification (dOAuth): RFC 7591 §3.2.1, client_secret_expires_at: "REQUIRED if
+      // "client_secret" is issued. Time at which the client secret will expire or 0 if it will not
+      // expire." Secrets here don't expire.
+      response.client_secret_expires_at = 0;
     }
 
     return new Response(JSON.stringify(response), {
@@ -2145,11 +2334,19 @@ class OAuthProviderImpl {
   private async handleApiRequest(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     // Get access token from Authorization header
     const authHeader = request.headers.get('Authorization');
+    const requestUrl = new URL(request.url);
+    const invalidToken = (description: string) =>
+      this.createErrorResponse('invalid_token', description, 401, {
+        'WWW-Authenticate': this.bearerChallenge(requestUrl, { code: 'invalid_token' }),
+      });
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return this.createErrorResponse('invalid_token', 'Missing or invalid access token', 401, {
-        'WWW-Authenticate':
-          'Bearer realm="OAuth", error="invalid_token", error_description="Missing or invalid access token"',
+      // Local modification (dOAuth): no credentials, or another scheme: the challenge alone, with no
+      // error code or other error information (RFC 6750 §3.1)
+      console.log('[OAUTH_PROVIDER] API request without a bearer token');
+      return new Response(null, {
+        status: 401,
+        headers: { 'WWW-Authenticate': this.bearerChallenge(requestUrl) },
       });
     }
 
@@ -2160,9 +2357,7 @@ class OAuthProviderImpl {
     const tokenParts = accessToken.split(':');
     if (tokenParts.length !== 3) {
       console.log('[OAUTH_PROVIDER] Invalid token format');
-      return this.createErrorResponse('invalid_token', 'Invalid token format', 401, {
-        'WWW-Authenticate': 'Bearer realm="OAuth", error="invalid_token"',
-      });
+      return invalidToken('Invalid token format');
     }
 
     const [userId, grantId, _] = tokenParts;
@@ -2179,18 +2374,14 @@ class OAuthProviderImpl {
     // Verify token
     if (!tokenData) {
       console.log('[OAUTH_PROVIDER] Access token not found');
-      return this.createErrorResponse('invalid_token', 'Invalid access token', 401, {
-        'WWW-Authenticate': 'Bearer realm="OAuth", error="invalid_token"',
-      });
+      return invalidToken('Invalid access token');
     }
     console.log('[OAUTH_PROVIDER] Access token data found:', { userId: shortUserId(userId), grantId, expiresAt: tokenData.expiresAt });
 
     // Check if token is expired (the scheduled cleanup deletes expired tokens only daily)
     const now = Math.floor(Date.now() / 1000);
     if (tokenData.expiresAt < now) {
-      return this.createErrorResponse('invalid_token', 'Access token expired', 401, {
-        'WWW-Authenticate': 'Bearer realm="OAuth", error="invalid_token"',
-      });
+      return invalidToken('Access token expired');
     }
 
     // Unwrap the encryption key using the access token
@@ -2299,6 +2490,11 @@ const DEFAULT_ACCESS_TOKEN_TTL = 60 * 60;
  * Length of generated token strings
  */
 const TOKEN_LENGTH = 32;
+
+/**
+ * Local modification (dOAuth): the well-known URI suffix of Protected Resource Metadata (RFC 9728 §3)
+ */
+const PROTECTED_RESOURCE_WELL_KNOWN = '/.well-known/oauth-protected-resource';
 
 // Helper Functions
 
@@ -2412,6 +2608,77 @@ async function generateTokenId(token: string): Promise<string> {
   const hashHex = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 
   return hashHex;
+}
+
+/** Local modification (dOAuth): a grant's refresh token family key, 32 random bytes in base64 */
+function generateRefreshTokenFamilyKey(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return arrayBufferToBase64(bytes.buffer);
+}
+
+/**
+ * Local modification (dOAuth): the tag of a refresh token: the first 16 bytes of HMAC-SHA-256,
+ * under the grant's family key, of the token's `userId:grantId:` prefix and random part; base64url
+ */
+async function refreshTokenTag(familyKey: string, prefix: string, random: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    base64ToArrayBuffer(familyKey),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${prefix}${random}`)));
+  return base64UrlEncode(String.fromCharCode(...mac.slice(0, 16)));
+}
+
+/**
+ * Local modification (dOAuth): a new refresh token for a grant, `userId:grantId:<random>.<tag>`. The
+ * tag (refreshTokenTag) lets the server recognize the token as this grant's even after it has been
+ * rotated out, while a token made up with a known `userId:grantId` prefix is not recognized, so it
+ * can't be used to have a grant revoked. Clients treat the token as opaque.
+ */
+async function mintRefreshToken(userId: string, grantId: string, familyKey: string): Promise<string> {
+  const prefix = `${userId}:${grantId}:`;
+  const random = generateRandomString(TOKEN_LENGTH);
+  return `${prefix}${random}.${await refreshTokenTag(familyKey, prefix, random)}`;
+}
+
+/**
+ * Local modification (dOAuth): whether `token` is a refresh token issued for this grant (its tag
+ * checks out under the grant's family key), current or rotated out. False for grants without a key.
+ */
+async function isRefreshTokenOfGrant(grant: Grant, token: string): Promise<boolean> {
+  if (!grant.refreshTokenFamilyKey) return false;
+  const prefix = `${grant.userId}:${grant.id}:`;
+  if (!token.startsWith(prefix)) return false;
+  const secret = token.slice(prefix.length);
+  const dot = secret.lastIndexOf('.');
+  if (dot < 0) return false;
+  const expected = await refreshTokenTag(grant.refreshTokenFamilyKey, prefix, secret.slice(0, dot));
+  return constantTimeEqual(expected, secret.slice(dot + 1));
+}
+
+/** Compares two strings in time that depends only on their length */
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Local modification (dOAuth): the response marked as not to be stored by any cache. RFC 6749 §5.1:
+ * "The authorization server MUST include the HTTP "Cache-Control" response header field [RFC2616]
+ * with a value of "no-store" in any response containing tokens, credentials, or other sensitive
+ * information, as well as the "Pragma" response header field [RFC2616] with a value of "no-cache"."
+ */
+function withNoStore(response: Response): Response {
+  const marked = new Response(response.body, response);
+  marked.headers.set('Cache-Control', 'no-store');
+  marked.headers.set('Pragma', 'no-cache');
+  return marked;
 }
 
 /**

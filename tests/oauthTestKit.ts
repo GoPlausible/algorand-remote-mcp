@@ -285,6 +285,8 @@ export function makeEnv() {
 		ACCOUNTS_DB: makeAccountsD1(),
 		PENDING_LOGINS: pendingLoginsNamespace(),
 		REGISTER_RATE_LIMITER: rateLimiter(),
+		// GET and POST /authorize: 60 steps a minute per address, as in wrangler.jsonc
+		AUTHORIZE_RATE_LIMITER: rateLimiter(60),
 		GOOGLE_CLIENT_ID: "google-id",
 		GOOGLE_CLIENT_SECRET: "google-secret",
 		GITHUB_CLIENT_ID: "github-id",

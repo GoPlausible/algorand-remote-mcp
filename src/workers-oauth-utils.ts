@@ -152,6 +152,55 @@ export async function takePendingRecord<T>(
 	return ((await pendingObject(namespace, `${keyPrefix}${value}`).take()) as T | null) ?? null;
 }
 
+// --- Rate limit of the login steps (run-1 audit lead 10) ---
+//
+// Every GET /authorize stores a pending record before the user does anything, and so does every
+// POST /authorize that names one: one Durable Object each. Nobody needs to be signed in to send
+// them, so one address could fill the account with them. The AUTHORIZE_RATE_LIMITER binding (the
+// Workers rate limiter, `ratelimits` in wrangler.jsonc) caps the two steps together per address
+// (CF-Connecting-IP). A real sign-in uses two (the picker, then the provider choice); the limit is
+// set far above what a person, or many people behind one address, can reach. The limiter counts
+// per Cloudflare location and only roughly (its counts are eventually consistent), so it stops a
+// flood from one address, not an attack spread over many. Without the binding there is no limit.
+
+/** The Workers rate limiting binding, as far as this file uses it */
+export interface RateLimiter {
+	limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
+/** Seconds a refused sign-in step is told to wait: the limiter's period */
+export const AUTHORIZE_RETRY_AFTER_SECONDS = 60;
+
+/**
+ * Counts one sign-in step for the request's address.
+ * @returns null when the step may go on (or there is no limiter); else the 429 page to answer with
+ */
+export async function authorizeRateLimited(
+	limiter: RateLimiter | undefined,
+	request: Request,
+): Promise<Response | null> {
+	if (!limiter) return null;
+	const key = request.headers.get("CF-Connecting-IP") || "unknown";
+	const { success } = await limiter.limit({ key });
+	if (success) return null;
+	console.warn("[WORKER_OAUTH_UTILS] Sign-in rate limit reached");
+	// RFC 6585 §4: 429 Too Many Requests, with Retry-After
+	return renderLoginErrorPage(
+		{
+			status: 429,
+			eyebrow: "Too many sign-ins",
+			title: "Too many sign-in attempts from your network",
+			message:
+				"This server has received an unusual number of sign-in requests from your network address in the last minute, so it has paused new ones for a moment.",
+			steps: [
+				"Wait a minute, then go back to the application and start the sign-in again.",
+				"If this keeps happening, something on your network may be sending sign-in requests automatically.",
+			],
+		},
+		{ "Retry-After": String(AUTHORIZE_RETRY_AFTER_SECONDS) },
+	);
+}
+
 // --- Helper Functions ---
 
 function _b64url(u8: Uint8Array) {

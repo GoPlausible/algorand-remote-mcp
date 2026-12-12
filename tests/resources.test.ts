@@ -17,8 +17,13 @@ import { skill } from "../src/utils/Skill.js";
 // cloudflare:workers, and the receipt/ARC-90 tools import the @cf-wasm/photon wasm build.
 vi.mock("agents/mcp", () => ({
 	McpAgent: class {
+		// mount() is serveSSE(): the HTTP+SSE transport of MCP 2024-11-05
 		static mount(path: string, options: unknown) {
-			return { path, options };
+			return { path, options, transport: "sse" };
+		}
+		// serve() defaults to Streamable HTTP (MCP 2025-11-25)
+		static serve(path: string, options: unknown) {
+			return { path, options, transport: "streamable-http" };
 		}
 	},
 }));
@@ -272,8 +277,10 @@ describe("Index Module", () => {
 	});
 
 	describe("OAuth provider paths", () => {
-		it("should configure correct API route", () => {
-			expect(oauthOptions.apiRoute).toBe("/sse");
+		it("should configure the two MCP endpoints, /sse and /mcp, as its only API routes", () => {
+			expect(Object.keys(oauthOptions.apiHandlers as object)).toEqual(["/sse", "/mcp"]);
+			expect(oauthOptions.apiRoute).toBeUndefined();
+			expect(oauthOptions.apiHandler).toBeUndefined();
 		});
 
 		it("should configure correct authorize endpoint", () => {
@@ -288,11 +295,24 @@ describe("Index Module", () => {
 			expect(oauthOptions.clientRegistrationEndpoint).toBe("/register");
 		});
 
-		it("should mount the MCP agent on the API route", () => {
-			expect(oauthOptions.apiHandler).toEqual({
+		it("should keep the MCP agent on /sse over HTTP+SSE, unchanged", () => {
+			expect((oauthOptions.apiHandlers as Record<string, unknown>)["/sse"]).toEqual({
 				path: "/sse",
 				options: { binding: "AlgorandRemoteMCP" },
+				transport: "sse",
 			});
+		});
+
+		it("should serve the same MCP agent on /mcp over Streamable HTTP (the owner, 2026-12-12)", () => {
+			expect((oauthOptions.apiHandlers as Record<string, unknown>)["/mcp"]).toEqual({
+				path: "/mcp",
+				options: { binding: "AlgorandRemoteMCP" },
+				transport: "streamable-http",
+			});
+		});
+
+		it("should publish Protected Resource Metadata (RFC 9728), as the MCP authorization spec requires", () => {
+			expect(oauthOptions.protectedResourceMetadata).toEqual({ resourceName: "Algorand Remote MCP" });
 		});
 	});
 });

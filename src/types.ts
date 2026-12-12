@@ -436,6 +436,12 @@ export interface Env {
 	REGISTER_RATE_LIMITER?: RateLimit;
 
 	/**
+	 * GET and POST /authorize: at most 60 sign-in steps per minute from one address (counted per
+	 * location); read by the shared login layer (oauth-handler.ts)
+	 */
+	AUTHORIZE_RATE_LIMITER?: RateLimit;
+
+	/**
 	 * R2 bucket binding for knowledge resources
 	 */
 	KNOWLEDGE_BUCKET?: R2Bucket;
