@@ -139,11 +139,12 @@ function vaultWorker(accounts: FakeD1) {
 					? Response.json({ bound: true })
 					: new Response("This account belongs to a different user", { status: 409 });
 			}
-			// The per-account Transit routes: the account must be ready
-			const name =
-				op === "transit/keypair"
-					? body.name
-					: decodeURIComponent(op.split("/").pop() ?? "");
+			// The per-account Transit routes: the account must be ready. The name comes in the body
+			// (doauth's security finding #16: never in the URL); the path forms get a 404 here.
+			const name = ["transit/keypair", "transit/publickey", "transit/sign"].includes(op)
+				? body?.name
+				: undefined;
+			if (typeof name !== "string") return new Response("Not found", { status: 404 });
 			const account = resolve(db, provider, name);
 			if (account.state === "none") return new Response("No account", { status: 404 });
 			if (account.state === "provisioning") return busy(2);
@@ -154,7 +155,7 @@ function vaultWorker(accounts: FakeD1) {
 				}
 				return Response.json({});
 			}
-			if (method === "GET" && op.startsWith("transit/publickey/")) {
+			if (method === "POST" && op === "transit/publickey") {
 				const publicKey = keys.get(uuid);
 				return publicKey
 					? Response.json({ public_key: publicKey })
@@ -316,7 +317,7 @@ describe("ensureUserAccount", () => {
 		// Created here and bound by vault-worker: no extra subject check
 		expect(worker.requests.map((r) => r.path)).toEqual([
 			"google/v1/identity/entity",
-			`google/transit/publickey/${EMAIL}`,
+			"google/transit/publickey",
 			"google/transit/keypair",
 		]);
 		expectReadOnly(accounts);

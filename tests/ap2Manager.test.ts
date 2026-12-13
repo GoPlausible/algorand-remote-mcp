@@ -241,9 +241,11 @@ describe("AP2 Manager", () => {
 					merchantPublicKey,
 				);
 				expect(fetch).toHaveBeenCalledTimes(1);
-				expect(fetch.mock.calls[0][0]).toBe(
-					"https://vault.test/google/transit/sign/shopper@example.com",
-				);
+				// The account name travels in the body, never in the URL (doauth's security finding #16)
+				expect(fetch.mock.calls[0][0]).toBe("https://vault.test/google/transit/sign");
+				expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({
+					name: "shopper@example.com",
+				});
 				expect(vc.proof.proofValue).toBe("test-vault-signature");
 				expect(vc.proof.verificationMethod).toBe(
 					`did:algo:${shopper.addr.toString()}#auth`,

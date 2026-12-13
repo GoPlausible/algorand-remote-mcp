@@ -108,11 +108,11 @@ describe("VaultManager - Address Derivation", () => {
 		} as unknown as Env;
 		const derivedAddress = await getUserAddress(env, "test@example.com", "google");
 		expect(derivedAddress).toBe(account.addr.toString());
-		expect(fetch).toHaveBeenCalledWith(
-			"https://vault.test/google/transit/publickey/test@example.com",
-			{
-				method: "GET",
-			},
-		);
+		// The account name travels in the body, never in the URL (doauth's security finding #16)
+		expect(fetch).toHaveBeenCalledWith("https://vault.test/google/transit/publickey", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ name: "test@example.com" }),
+		});
 	});
 });

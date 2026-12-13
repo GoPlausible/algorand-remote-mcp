@@ -1655,6 +1655,12 @@ class OAuthProviderImpl {
     // Include Authorization explicitly since it's not included in * for security reasons
     newResponse.headers.set('Access-Control-Allow-Headers', 'Authorization, *');
     newResponse.headers.set('Access-Control-Max-Age', '86400'); // 24 hours
+    // Local modification (dOAuth, 2026-12-13): a server without corsAllowedHosts echoes any origin, so
+    // the answer depends on Origin and says so to caches (Fetch, "CORS protocol and HTTP caches").
+    // With corsAllowedHosts, Vary was added above.
+    if (!this.options.corsAllowedHosts) {
+      newResponse.headers.append('Vary', 'Origin');
+    }
 
     return newResponse;
   }

@@ -104,10 +104,16 @@ export async function getPublicKey(
 	console.log(`Fetching public key from vault (provider: ${provider})`);
 
 	try {
+		// The account name goes in the body, never in the URL: Workers Logs and Logpush keep each
+		// request's URL (doauth's security finding #16, 2026-12-13)
 		const response = await env.HCV_WORKER.fetch(
-			`${env.HCV_WORKER_URL}/${provider}/transit/publickey/${keyName}`,
+			`${env.HCV_WORKER_URL}/${provider}/transit/publickey`,
 			{
-				method: "GET",
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ name: keyName }),
 			},
 		);
 
@@ -145,14 +151,16 @@ export async function signWithTransit(
 	}
 
 	try {
+		// The account name goes in the body, never in the URL (doauth's security finding #16)
 		const response = await env.HCV_WORKER.fetch(
-			`${env.HCV_WORKER_URL}/${provider}/transit/sign/${keyName}`,
+			`${env.HCV_WORKER_URL}/${provider}/transit/sign`,
 			{
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
 				},
 				body: JSON.stringify({
+					name: keyName,
 					input: data,
 				}),
 			},
