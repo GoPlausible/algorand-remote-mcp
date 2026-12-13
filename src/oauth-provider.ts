@@ -246,6 +246,17 @@ export interface OAuthProviderOptions {
   allowedRedirectHosts?: string[];
 
   /**
+   * Local modification (dOAuth, 2026-12-13): the hosts whose web pages may read this server's answers
+   * in a browser (CORS), for a server that serves only its operator's own applications. The hosts are
+   * given as in allowedRedirectHosts; an origin must be `https://` and one of them, on the default port.
+   * Applies where CORS headers are sent: the metadata documents, /token, /register and the API routes.
+   * A request from another origin gets no CORS headers (a preflight still gets its 204), so the browser
+   * does not let the page read the answer; every such answer carries `Vary: Origin`. Unset means every
+   * origin (upstream's behavior).
+   */
+  corsAllowedHosts?: string[];
+
+  /**
    * Optional callback function that is called during token exchange.
    * This allows updating the props stored in both the access token and the grant.
    * For example, if the application itself is also a client to some other OAuth API,
@@ -994,10 +1005,13 @@ class OAuthProviderImpl {
       }
     }
 
-    // Local modification (dOAuth): the hosts a redirect URI may name (allowedRedirectHosts)
-    for (const host of options.allowedRedirectHosts ?? []) {
-      if (!/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(host)) {
-        throw new TypeError(`allowedRedirectHosts: ${host} is not a lowercase host name, or *. and one`);
+    // Local modification (dOAuth): the hosts a redirect URI may name (allowedRedirectHosts), and the
+    // hosts whose pages may read this server's answers (corsAllowedHosts)
+    for (const option of ['allowedRedirectHosts', 'corsAllowedHosts'] as const) {
+      for (const host of options[option] ?? []) {
+        if (!/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(host)) {
+          throw new TypeError(`${option}: ${host} is not a lowercase host name, or *. and one`);
+        }
       }
     }
 
@@ -1406,8 +1420,7 @@ class OAuthProviderImpl {
     } catch {
       return 'A redirect URI must be an absolute URI';
     }
-    const allowed = hosts.some((host) => (host.startsWith('*.') ? hostname.endsWith(host.slice(1)) : hostname === host));
-    return allowed ? null : `A redirect URI must be on a host this server serves (${hosts.join(', ')})`;
+    return hostListed(hostname, hosts) ? null : `A redirect URI must be on a host this server serves (${hosts.join(', ')})`;
   }
 
   /** Why this server refuses the redirect URI `uri`: the protocol's rule, then its own hosts; or null */
@@ -1615,6 +1628,18 @@ class OAuthProviderImpl {
     // Get the Origin header from the request
     const origin = request.headers.get('Origin');
 
+    // Local modification (dOAuth, 2026-12-13): with corsAllowedHosts, only those hosts' pages get CORS
+    // headers. The answer then depends on Origin, so it says so to caches, with or without one (Fetch,
+    // "CORS protocol and HTTP caches").
+    if (this.options.corsAllowedHosts) {
+      const varied = new Response(response.body, response);
+      varied.headers.append('Vary', 'Origin');
+      if (!origin || !this.corsOriginAllowed(origin)) {
+        return varied;
+      }
+      response = varied;
+    }
+
     // If there's no Origin header, return the original response
     if (!origin) {
       return response;
@@ -1632,6 +1657,24 @@ class OAuthProviderImpl {
     newResponse.headers.set('Access-Control-Max-Age', '86400'); // 24 hours
 
     return newResponse;
+  }
+
+  /**
+   * Local modification (dOAuth, 2026-12-13): whether a page on `origin` (the request's Origin header)
+   * may read this server's answers: an https origin on the default port, whose host corsAllowedHosts
+   * lists. An origin is a scheme, a host and a port only, so anything else (`null`, a path) is refused.
+   */
+  private corsOriginAllowed(origin: string): boolean {
+    let url: URL;
+    try {
+      url = new URL(origin);
+    } catch {
+      return false;
+    }
+    if (url.protocol !== 'https:' || url.port !== '' || url.origin !== origin) {
+      return false;
+    }
+    return hostListed(url.hostname, this.options.corsAllowedHosts ?? []);
   }
 
   /**
@@ -2830,6 +2873,15 @@ export function redirectUriProblem(uri: string): string | null {
   if (url.protocol === 'https:') return null;
   if (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname)) return null;
   return 'A redirect URI must use https, or http on localhost, 127.0.0.1 or [::1]';
+}
+
+/**
+ * Local modification (dOAuth): whether `hostname` is on the list `hosts` (the allowedRedirectHosts and
+ * corsAllowedHosts options): a host given exactly, or as `*.example.com` for every subdomain of
+ * example.com at any depth, matched after a dot (so not `evilexample.com`, nor example.com itself)
+ */
+function hostListed(hostname: string, hosts: string[]): boolean {
+  return hosts.some((host) => (host.startsWith('*.') ? hostname.endsWith(host.slice(1)) : hostname === host));
 }
 
 /** A loopback http redirect URI split around its port: scheme and host, then everything after */
