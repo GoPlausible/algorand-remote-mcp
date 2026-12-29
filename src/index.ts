@@ -25,6 +25,12 @@ import {
 } from "./tools";
 import { type Env, type Props, type State, VaultResponse } from "./types";
 import { ResponseProcessor } from "./utils";
+import {
+	type SessionOwner,
+	type SessionUser,
+	compareSessionOwner,
+	tieSessionsToUser,
+} from "./utils/mcpSessions";
 import { ensureUserAccount } from "./utils/vaultManager";
 
 // The Durable Object class behind PENDING_LOGINS must be exported from the main module
@@ -244,6 +250,11 @@ export class AlgorandRemoteMCP extends McpAgent<Env, State, Props> {
 	onStateUpdate(state: State) {
 		// console.log({ stateUpdate: state });
 	}
+
+	/** Whose session this object holds, asked before every request that names it (utils/mcpSessions.ts) */
+	async sessionOwner(user: SessionUser): Promise<SessionOwner> {
+		return compareSessionOwner(this.ctx.storage, user);
+	}
 }
 // export default AlgorandRemoteMCP.mount("/sse", {
 //   binding: "AlgorandRemoteMCP",
@@ -282,14 +293,18 @@ export class AlgorandRemoteMCP extends McpAgent<Env, State, Props> {
 export default new OAuthProvider({
 	// Two MCP transports to the same agent, behind the same dOAuth login (the owner, 2026-12-12): the
 	// HTTP+SSE transport of MCP 2024-11-05 at /sse, as before, and Streamable HTTP (MCP 2025-11-25) at
-	// /mcp. Each session is one AlgorandRemoteMCP object, named by its transport and session ID.
+	// /mcp. Each session is one AlgorandRemoteMCP object, named by its transport and session ID, and
+	// only the user who started it may use it (tieSessionsToUser: the ID alone must never decide whose
+	// key signs).
 	apiHandlers: {
-		"/sse": AlgorandRemoteMCP.mount("/sse", {
-			binding: "AlgorandRemoteMCP",
-		}) as any,
-		"/mcp": AlgorandRemoteMCP.serve("/mcp", {
-			binding: "AlgorandRemoteMCP",
-		}) as any,
+		"/sse": tieSessionsToUser(
+			AlgorandRemoteMCP.mount("/sse", { binding: "AlgorandRemoteMCP" }) as any,
+			{ binding: "AlgorandRemoteMCP", transport: "sse" },
+		) as any,
+		"/mcp": tieSessionsToUser(
+			AlgorandRemoteMCP.serve("/mcp", { binding: "AlgorandRemoteMCP" }) as any,
+			{ binding: "AlgorandRemoteMCP", transport: "streamable-http" },
+		) as any,
 	},
 	authorizeEndpoint: "/authorize",
 	clientRegistrationEndpoint: "/register",

@@ -24,6 +24,10 @@ import type {
 /** What a caller is told while another request is creating the same account */
 const WALLET_BEING_CREATED = "The wallet is being created; try again in a few seconds";
 
+/** What the user of an X account with no recorded X user is told (vault-worker answers 403) */
+const ACCOUNT_NOT_LINKED =
+	"This X account was created before dOAuth recorded which X user it belongs to. Ask GoPlausible to link it to you";
+
 /**
  * The error text for a refused vault-worker request. A 503 means another request is creating this
  * account right now (vault-worker holds a claim on the name and sends Retry-After): try again.
@@ -295,8 +299,10 @@ export async function readAccount(
  * Ties each Vault account to the provider's permanent user ID, so that a recycled email or X handle
  * cannot inherit another person's account (the same rule as doauth's checkSubjectBinding). It asks
  * vault-worker (`POST <provider>/v1/identity/subject`), which binds an account that has no binding
- * yet to this caller, atomically, and answers whether the account is this caller's. New accounts are
- * bound by vault-worker when ensureUserAccount creates them with their subject.
+ * yet to this caller, atomically, and answers whether the account is this caller's. An X account is
+ * never bound that way, because its username can change hands: without a recorded user it is refused
+ * (403) until the operator records one. New accounts are bound by vault-worker when
+ * ensureUserAccount creates them with their subject.
  * @param keyName The account name: the email, or the X username
  * @param subjectId The provider's permanent user ID (`props.id`)
  * @returns null when the caller may use the account (or there is none yet), otherwise why not
@@ -336,6 +342,9 @@ export async function checkSubjectBinding(
 		case 404:
 			// No account yet: ensureUserAccount creates it, bound to this subject
 			return null;
+		case 403:
+			console.warn("Account has no recorded provider user:", { provider });
+			return ACCOUNT_NOT_LINKED;
 		case 409:
 			console.warn("Account is bound to a different provider user:", { provider });
 			return `This account belongs to a different ${provider} user`;
@@ -354,7 +363,7 @@ export async function checkSubjectBinding(
  * @param provider The login provider
  * @param subjectId The provider's permanent user ID (required): a newly created account is bound to
  *   it by vault-worker, and an account this call did not create must be bound to it (vault-worker binds
- *   an older account without a binding on first use). This is the only subject check a session needs:
+ *   an older account without a binding on first use, except on X). This is the only subject check a session needs:
  *   the MCP servers' init() calls this before any tool exists.
  * @returns Promise resolving to account type
  */

@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker, { AlgorandRemoteMCP } from "../src/index";
 import { registerKnowledgeResources, registerSkillResource } from "../src/resources";
 import { categoryDisplayNames, categoryNames } from "../src/resources/knowledge";
@@ -15,18 +15,25 @@ import { skill } from "../src/utils/Skill.js";
 
 // src/index.ts pulls in modules Node cannot load: agents/mcp and src/oauth-provider import
 // cloudflare:workers, and the receipt/ARC-90 tools import the @cf-wasm/photon wasm build.
-vi.mock("agents/mcp", () => ({
-	McpAgent: class {
-		// mount() is serveSSE(): the HTTP+SSE transport of MCP 2024-11-05
-		static mount(path: string, options: unknown) {
-			return { path, options, transport: "sse" };
-		}
-		// serve() defaults to Streamable HTTP (MCP 2025-11-25)
-		static serve(path: string, options: unknown) {
-			return { path, options, transport: "streamable-http" };
-		}
-	},
-}));
+/** The requests that reached the MCP library, with the transport that got them */
+const reached = vi.hoisted(() => [] as { path: string; options: unknown; transport: string }[]);
+vi.mock("agents/mcp", () => {
+	const library = (path: string, options: unknown, transport: string) => ({
+		fetch: async () => {
+			reached.push({ path, options, transport });
+			return new Response("from the library");
+		},
+	});
+	return {
+		McpAgent: class {
+			// mount() is serveSSE(): the HTTP+SSE transport of MCP 2024-11-05
+			static mount = (path: string, options: unknown) => library(path, options, "sse");
+			// serve() defaults to Streamable HTTP (MCP 2025-11-25)
+			static serve = (path: string, options: unknown) =>
+				library(path, options, "streamable-http");
+		},
+	};
+});
 vi.mock("../src/oauth-provider", () => ({
 	default: class {
 		options: unknown;
@@ -277,6 +284,40 @@ describe("Index Module", () => {
 	});
 
 	describe("OAuth provider paths", () => {
+		const ALICE = { provider: "google", id: "alice-sub" };
+		const MALLORY = { provider: "google", id: "mallory-sub" };
+
+		// The only sessions are Alice's, "1" on each transport, held by the real agent class
+		const names = ["sse:1", "streamable-http:1"];
+		const env = {
+			AlgorandRemoteMCP: {
+				idFromName: (name: string) => name,
+				get: (name: string) => ({
+					sessionOwner: (user: Partial<Props>) =>
+						AlgorandRemoteMCP.prototype.sessionOwner.call(
+							{
+								ctx: {
+									storage: {
+										get: async () => (names.includes(name) ? ALICE : undefined),
+									},
+								},
+							} as unknown as AlgorandRemoteMCP,
+							user,
+						),
+				}),
+			},
+		};
+		// As the provider sends a request to an MCP endpoint: the token's user is ctx.props
+		const send = (endpoint: string, request: Request, props: unknown): Promise<Response> =>
+			(oauthOptions.apiHandlers as Record<string, any>)[endpoint].fetch(request, env, {
+				props,
+			});
+
+		beforeEach(() => {
+			reached.length = 0;
+			vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		});
+
 		it("should configure the two MCP endpoints, /sse and /mcp, as its only API routes", () => {
 			expect(Object.keys(oauthOptions.apiHandlers as object)).toEqual(["/sse", "/mcp"]);
 			expect(oauthOptions.apiRoute).toBeUndefined();
@@ -295,24 +336,48 @@ describe("Index Module", () => {
 			expect(oauthOptions.clientRegistrationEndpoint).toBe("/register");
 		});
 
-		it("should keep the MCP agent on /sse over HTTP+SSE, unchanged", () => {
-			expect((oauthOptions.apiHandlers as Record<string, unknown>)["/sse"]).toEqual({
-				path: "/sse",
-				options: { binding: "AlgorandRemoteMCP" },
-				transport: "sse",
-			});
+		it("should keep the MCP agent on /sse over HTTP+SSE", async () => {
+			await send("/sse", new Request("https://mcp.example/sse"), ALICE);
+			expect(reached).toEqual([
+				{ path: "/sse", options: { binding: "AlgorandRemoteMCP" }, transport: "sse" },
+			]);
 		});
 
-		it("should serve the same MCP agent on /mcp over Streamable HTTP (the owner, 2026-12-12)", () => {
-			expect((oauthOptions.apiHandlers as Record<string, unknown>)["/mcp"]).toEqual({
-				path: "/mcp",
-				options: { binding: "AlgorandRemoteMCP" },
-				transport: "streamable-http",
-			});
+		it("should serve the same MCP agent on /mcp over Streamable HTTP (the owner, 2026-12-12)", async () => {
+			await send("/mcp", new Request("https://mcp.example/mcp", { method: "POST" }), ALICE);
+			expect(reached).toEqual([
+				{
+					path: "/mcp",
+					options: { binding: "AlgorandRemoteMCP" },
+					transport: "streamable-http",
+				},
+			]);
+		});
+
+		it.each([
+			["/sse", "https://mcp.example/sse/message?sessionId=1", {}],
+			["/mcp", "https://mcp.example/mcp", { "mcp-session-id": "1" }],
+		])(
+			"should let only the user who started a session use it, on %s",
+			async (endpoint, url, headers) => {
+				const message = () => new Request(url, { method: "POST", headers });
+				expect((await send(endpoint, message(), MALLORY)).status).toBe(404);
+				expect(reached).toEqual([]);
+				expect((await send(endpoint, message(), ALICE)).status).toBe(200);
+				expect(reached).toHaveLength(1);
+			},
+		);
+
+		it("should not let a link choose the session ID on /sse", async () => {
+			const planted = new Request("https://mcp.example/sse?sessionId=2");
+			expect((await send("/sse", planted, ALICE)).status).toBe(400);
+			expect(reached).toEqual([]);
 		});
 
 		it("should publish Protected Resource Metadata (RFC 9728), as the MCP authorization spec requires", () => {
-			expect(oauthOptions.protectedResourceMetadata).toEqual({ resourceName: "Algorand Remote MCP" });
+			expect(oauthOptions.protectedResourceMetadata).toEqual({
+				resourceName: "Algorand Remote MCP",
+			});
 		});
 	});
 });

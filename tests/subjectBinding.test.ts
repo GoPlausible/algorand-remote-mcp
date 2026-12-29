@@ -93,7 +93,7 @@ const count = (db: Rows, table: string) =>
  * vault-worker (doauth's vault-worker/src/index.mjs), as far as these calls need it. It is the
  * account store's writer, so this fake writes the database directly, with vault-worker's answers:
  * 404 no account, 503 (with Retry-After) while one is being created, 409 when it exists or is bound
- * to another user.
+ * to another user, 403 for an X account with no recorded user.
  */
 function vaultWorker(accounts: FakeD1) {
 	const db = accounts.db;
@@ -131,6 +131,9 @@ function vaultWorker(accounts: FakeD1) {
 				const account = resolve(db, provider, body.name);
 				if (account.state === "none") return new Response("none", { status: 404 });
 				if (account.state === "provisioning") return busy(2);
+				if (provider === "twitter" && !subjectOf(db, account.entityId, provider)) {
+					return new Response("This X account has no recorded user", { status: 403 });
+				}
 				db.prepare(
 					`INSERT INTO vault_subjects (provider, entity_id, subject_id) VALUES (?, ?, ?)
 					 ON CONFLICT (provider, entity_id) DO NOTHING`,
@@ -252,6 +255,20 @@ describe("checkSubjectBinding (through vault-worker's subject route)", () => {
 			/different google user/,
 		);
 		expect(subjectOf(db, "ent-old")).toBe(SUBJECT);
+	});
+
+	it("refuses an X account with no recorded user, saying how to get it linked", async () => {
+		const { env, db, worker } = vaultEnv();
+		plantAccount(db, { provider: "twitter", name: "alice_x" });
+		expect(await checkSubjectBinding(env, "twitter", "alice_x", "x-1")).toMatch(
+			/Ask GoPlausible to link it/,
+		);
+		// So the session never starts: the key is not touched, and none is made
+		await expect(ensureUserAccount(env, "alice_x", "twitter", "x-1")).rejects.toThrow(
+			/Ask GoPlausible to link it/,
+		);
+		expect(subjectOf(db, "ent-old", "twitter")).toBeUndefined();
+		expect(worker.requests.every((r) => r.path === "twitter/v1/identity/subject")).toBe(true);
 	});
 
 	it("says to try again while the account is being created (503)", async () => {

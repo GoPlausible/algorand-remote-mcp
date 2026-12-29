@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
  * These files are synced copies of masters in doauth/client-worker/src, never edited here: the
  * protocol's OAuth provider (decision D2, 2026-11-20) and the login layer, the same on all three
  * dOAuth servers (2026-11-21). doauth's scripts/sync-oauth-provider.mjs copies them and records each
- * hash beside the copy. This repo is still the master of utils/vaultManager.ts, which lite copies.
+ * hash beside the copy. This repo is still the master of utils/vaultManager.ts and
+ * utils/mcpSessions.ts, which lite copies.
  * The same script copies the D1 schemas of the shared stores into tests/fixtures/, where the test
  * fakes load them (tests/oauthTestKit.ts); only doauth applies them to the real databases.
  */

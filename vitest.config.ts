@@ -7,6 +7,9 @@ export default defineConfig({
 		environment: "node",
 		include: ["tests/**/*.test.ts"],
 		testTimeout: 30000,
+		// The MCP library imports cloudflare:workers itself: bundle it here, so the alias below applies
+		// (tests/mcpSessions.test.ts runs the installed library)
+		server: { deps: { inline: [/node_modules\/agents\//, /partyserver/, /partysocket/] } },
 	},
 	resolve: {
 		alias: {
