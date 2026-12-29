@@ -30,6 +30,8 @@ class FakeSession {
 	/** Everything the library did to this object: empty means the request never reached it */
 	reached: string[] = [];
 	messages: unknown[] = [];
+	/** The requests the library sent to this object */
+	requests: Request[] = [];
 
 	private start(props: unknown) {
 		if (props !== undefined && !this.storage.has("props")) this.storage.set("props", props);
@@ -66,8 +68,9 @@ class FakeSession {
 		this.storage.clear();
 	}
 	// Both
-	async fetch() {
+	async fetch(request: Request) {
 		this.reached.push("fetch");
+		this.requests.push(request);
 		return { webSocket: { accept() {}, addEventListener() {}, send() {}, close() {} } };
 	}
 	async onSSEMcpMessage(_id: string, message: any) {
@@ -240,6 +243,127 @@ describe("/mcp (Streamable HTTP)", () => {
 		);
 		expect(response?.status).toBe(404);
 		expect(ns.get(`streamable-http:${id}`).reached).toEqual([]);
+	});
+});
+
+describe("what reaches the library", () => {
+	const seen: Request[] = [];
+	const recorder = {
+		fetch: async (request: Request) => {
+			seen.push(request);
+			return new Response("ok");
+		},
+	};
+	/** What a client could send to pass for another user in the library's own language */
+	const FORGED = {
+		"X-PartyKit-Props": JSON.stringify(ALICE),
+		"x-partykit-room": "streamable-http:other",
+		"cf-mcp-method": "SSE",
+		"cf-mcp-message": "e30=",
+	};
+	const internal = (headers: Headers) =>
+		[...headers.keys()].filter((name) => /^(x-partykit-|cf-mcp-)/.test(name));
+
+	beforeEach(() => {
+		seen.length = 0;
+	});
+
+	it.each(["sse", "streamable-http"] as const)(
+		"never carries the library's internal headers from a client (%s), with or without a session",
+		async (transport) => {
+			const handler = tieSessionsToUser(recorder, { ...options, transport });
+			ns.get(`${transport}:session-1`).storage.set("props", MALLORY);
+			const requests =
+				transport === "sse"
+					? [
+							new Request("https://mcp.example/sse", { headers: FORGED }),
+							post("/sse/message?sessionId=session-1", CALL, FORGED),
+						]
+					: [
+							post("/mcp", INITIALIZE, FORGED),
+							post("/mcp", CALL, { ...FORGED, "mcp-session-id": "session-1" }),
+						];
+			for (const request of requests) {
+				expect((await handler.fetch(request, env, as(MALLORY))).status).toBe(200);
+			}
+			expect(seen).toHaveLength(2);
+			for (const request of seen) expect(internal(request.headers)).toEqual([]);
+			// The rest of the request arrives unchanged
+			expect(seen[1].method).toBe("POST");
+			expect(seen[1].headers.get("content-type")).toBe("application/json");
+			expect(await seen[1].json()).toEqual(CALL);
+			// The log names the headers, never what they said
+			expect(JSON.stringify((console.warn as any).mock.calls)).not.toMatch(/alice/);
+		},
+	);
+
+	it("is the client's own request when it carries none of them", async () => {
+		const handler = tieSessionsToUser(recorder, { ...options, transport: "streamable-http" });
+		const request = post("/mcp", INITIALIZE);
+		await handler.fetch(request, env, as(ALICE));
+		expect(seen[0]).toBe(request);
+	});
+
+	it("reaches the session's object without them, through the installed library", async () => {
+		const session = ns.get("streamable-http:session-1");
+		session.storage.set("props", MALLORY);
+		session.storage.set("initialized", INITIALIZE);
+		await settled(
+			mcp.fetch(
+				post("/mcp", CALL, { ...FORGED, "mcp-session-id": "session-1" }),
+				env,
+				as(MALLORY),
+			),
+		);
+		expect(session.requests).toHaveLength(1);
+		expect(session.requests[0].headers.get("x-partykit-props")).toBeNull();
+	});
+});
+
+describe("a session that can't start because of the account", () => {
+	/** The library's handler, failing as it does when the agent's init() throws */
+	const failing = (message: string) =>
+		tieSessionsToUser(
+			{
+				fetch: async () => {
+					throw new Error(message);
+				},
+			},
+			{ ...options, transport: "streamable-http" },
+		);
+
+	it.each([
+		[
+			"Failed to ensure user account: This X account was created before dOAuth recorded which X user it belongs to. Ask GoPlausible to link it to you",
+			403,
+			/^This X account was created before .* link it to you$/,
+		],
+		[
+			"Failed to ensure user account: This account belongs to a different twitter user",
+			403,
+			/^This account belongs to a different twitter user$/,
+		],
+		[
+			"Failed to ensure user account: The wallet is being created; try again in 2 seconds",
+			503,
+			/^The wallet is being created; try again in 2 seconds$/,
+		],
+	])("tells the user why: %s", async (message, status, text) => {
+		const response = await failing(message).fetch(post("/mcp", INITIALIZE), env, as(ALICE));
+		expect(response.status).toBe(status);
+		const body = (await response.json()) as any;
+		expect(body).toMatchObject({ jsonrpc: "2.0", error: { code: -32000 }, id: null });
+		expect(body.error.message).toMatch(text);
+	});
+
+	it("says nothing about any other failure", async () => {
+		await expect(
+			failing("Failed to ensure user account: internal detail").fetch(
+				post("/mcp", INITIALIZE),
+				env,
+				as(ALICE),
+			),
+		).rejects.toThrow("internal detail");
 	});
 });
 

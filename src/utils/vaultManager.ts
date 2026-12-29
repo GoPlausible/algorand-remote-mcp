@@ -29,6 +29,23 @@ const ACCOUNT_NOT_LINKED =
 	"This X account was created before dOAuth recorded which X user it belongs to. Ask GoPlausible to link it to you";
 
 /**
+ * What the user is told when a session can't start because of their account (ensureUserAccount's
+ * errors), and the HTTP status for it; null for any other error. It takes the error's text, which is
+ * all that is left of it once it has crossed from the session's Durable Object.
+ */
+export function accountRefusal(errorText: string): { status: 403 | 503; text: string } | null {
+	if (errorText.includes(ACCOUNT_NOT_LINKED)) {
+		return { status: 403, text: ACCOUNT_NOT_LINKED };
+	}
+	const otherUser = /This account belongs to a different \w+ user/.exec(errorText);
+	if (otherUser) {
+		return { status: 403, text: otherUser[0] };
+	}
+	const beingCreated = /The wallet is being created; try again in [\w ]+ seconds/.exec(errorText);
+	return beingCreated ? { status: 503, text: beingCreated[0] } : null;
+}
+
+/**
  * The error text for a refused vault-worker request. A 503 means another request is creating this
  * account right now (vault-worker holds a claim on the name and sends Retry-After): try again.
  */
