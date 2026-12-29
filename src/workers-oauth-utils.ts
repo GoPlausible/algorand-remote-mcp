@@ -5,7 +5,7 @@
 import type { Context } from "hono";
 import type { AuthRequest, ClientInfo, OAuthHelpers } from "./oauth-provider";
 import { COOKIE_PREFIX, oauthServerInfo } from "./oauth-server-info";
-import type { PendingLogins } from "./pending-logins";
+import type { PendingLogins, SignInEnd } from "./pending-logins";
 
 /** What each sign-in provider is asked to share (the upstream scopes), shown on the picker too */
 export const UPSTREAM_SCOPES: Record<Provider, string> = {
@@ -150,6 +150,31 @@ export async function takePendingRecord<T>(
 	if (!cookie || !timingSafeEqual(cookie, value)) return null;
 
 	return ((await pendingObject(namespace, `${keyPrefix}${value}`).take()) as T | null) ?? null;
+}
+
+/**
+ * Providers whose access token outlives an unused sign-in: GitHub ends one only after a year without
+ * use, LinkedIn after 60 days. Google's lasts an hour and X's two (no offline.access scope), so nothing
+ * is left of those to revoke.
+ */
+const LONG_LIVED_UPSTREAM_TOKENS: readonly Provider[] = ["github", "linkedin"];
+
+/**
+ * Has the provider's token revoked when the new sign-in ends without a logout (48 hours without use,
+ * UNUSED_SIGN_IN_TTL in oauth-provider.ts): the one part of a logout the store's own end can't do,
+ * because only the app's token opens the grant's props. A failure here is logged and never stops the
+ * login: the sign-in itself ends all the same.
+ */
+export async function revokeUpstreamAtSignInEnd(
+	namespace: DurableObjectNamespace<PendingLogins>,
+	signIn: SignInEnd,
+): Promise<void> {
+	if (!LONG_LIVED_UPSTREAM_TOKENS.includes(signIn.provider)) return;
+	try {
+		await pendingObject(namespace, `signin:${signIn.userId}:${signIn.grantId}`).revokeAtSignInEnd(signIn);
+	} catch (error) {
+		console.error("[WORKER_OAUTH_UTILS] The provider token's revocation could not be scheduled:", error);
+	}
 }
 
 // --- Rate limit of the login steps (run-1 audit lead 10) ---

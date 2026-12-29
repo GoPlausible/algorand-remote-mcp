@@ -345,7 +345,7 @@ export interface OAuthHelpers {
    * @param options - Options specifying the grant details
    * @returns A Promise resolving to an object containing the redirect URL
    */
-  completeAuthorization(options: CompleteAuthorizationOptions): Promise<{ redirectTo: string }>;
+  completeAuthorization(options: CompleteAuthorizationOptions): Promise<{ redirectTo: string; grantId: string }>;
 
   /**
    * Creates a new OAuth client
@@ -1972,7 +1972,7 @@ class OAuthProviderImpl {
     // - Remove PKCE-related fields (one-time use)
     // - Remove auth code wrapped key (no longer needed)
     // - Add the refresh token hash and wrapped key
-    // - Make it permanent (no TTL)
+    // - Give it the end of an unused sign-in instead of the code's 10 minutes (see UNUSED_SIGN_IN_TTL)
     delete grantData.authCodeId;
     grantData.usedAuthCodeId = codeHash; // to recognize this code if it is presented again
     delete grantData.codeChallenge;
@@ -2001,7 +2001,7 @@ class OAuthProviderImpl {
       },
     };
 
-    // Update the grant with the refresh token hash and no TTL, and save the access token with its TTL
+    // Update the grant with the refresh token hash and its end, and save the access token with its TTL
     // (the potentially callback-provided one). Local modification (dOAuth): the store does both only
     // while the grant still holds this code, so a code is redeemed once even by concurrent requests
     // (RFC 6749 §4.1.2).
@@ -3274,6 +3274,18 @@ const MAX_LIST_LIMIT = 1000;
 /** A client's last use is written at most once an hour, so a refresh rarely costs an extra row write */
 const CLIENT_USE_GRANULARITY = 60 * 60;
 
+/**
+ * Local modification (dOAuth, the owner's decision of 2026-12-29): how long a sign-in (a grant) lasts
+ * without use, in seconds. RFC 9700 §4.14.2: "Refresh tokens SHOULD expire if the client has been
+ * inactive for some time, i.e., the refresh token has not been used to obtain fresh access tokens for
+ * some time. The expiration time is at the discretion of the authorization server." The time counts
+ * from the end of the last access token, because using an access token writes nothing to the store, only
+ * issuing one does: so a sign-in ends 48 hours after its last use or up to one access token lifetime
+ * later, never earlier. The grant's `expires_at` holds that end, each refresh moves it, and an ended
+ * grant is refused like one that was logged out. The same on every dOAuth server: they share the store.
+ */
+export const UNUSED_SIGN_IN_TTL = 48 * 60 * 60;
+
 /** The refresh token state of a grant as read, for a conditional write */
 interface RefreshState {
   refreshTokenId?: string;
@@ -3287,19 +3299,20 @@ interface OAuthStore {
   putClient(client: ClientInfo): Promise<void>;
   deleteClient(clientId: string): Promise<void>;
   listClients(options?: ListOptions): Promise<ListResult<ClientInfo>>;
-  /** The grant, or null if there is none (or its unexchanged code has expired) */
+  /** The grant, or null if there is none, its unexchanged code has expired, or it ended unused */
   getGrant(userId: string, grantId: string): Promise<Grant | null>;
-  /** Stores a new grant: an authorization code's, expiring after `ttlSeconds`, or a permanent one */
+  /** Stores a new grant: an authorization code's, expiring after `ttlSeconds`, or one with no end yet */
   createGrant(grant: Grant, ttlSeconds?: number): Promise<void>;
   /**
    * Code exchange: replaces the grant (now without its code, with its first refresh token) and
-   * stores the access token, only while the grant still holds the code `codeId`.
+   * stores the access token, only while the grant still holds the code `codeId`. The grant's end
+   * becomes that of an unused sign-in (UNUSED_SIGN_IN_TTL after the access token's).
    * @returns false when the code was redeemed by another request in the meantime, or the grant is gone
    */
   exchangeCode(grant: Grant, codeId: string, token: Token, tokenTtl: number): Promise<boolean>;
   /**
    * Refresh: replaces the grant (rotated refresh tokens) and stores the access token, only while
-   * the grant's refresh token state is still `expected`, as read.
+   * the grant's refresh token state is still `expected`, as read. Moves the grant's end, as above.
    * @returns false when another request changed or deleted the grant in the meantime
    */
   rotateRefresh(grant: Grant, expected: RefreshState, token: Token, tokenTtl: number): Promise<boolean>;
@@ -3402,10 +3415,18 @@ class D1OAuthStore implements OAuthStore {
       this.db
         .prepare(
           `UPDATE oauth_grants
-           SET record = ?, auth_code_id = NULL, refresh_token_id = ?, previous_refresh_token_id = NULL, expires_at = NULL
+           SET record = ?, auth_code_id = NULL, refresh_token_id = ?, previous_refresh_token_id = NULL, expires_at = ?
            WHERE user_id = ? AND grant_id = ? AND auth_code_id = ? AND (expires_at IS NULL OR expires_at > ?)`
         )
-        .bind(JSON.stringify(grant), grant.refreshTokenId ?? null, grant.userId, grant.id, codeId, now),
+        .bind(
+          JSON.stringify(grant),
+          grant.refreshTokenId ?? null,
+          token.expiresAt + UNUSED_SIGN_IN_TTL,
+          grant.userId,
+          grant.id,
+          codeId,
+          now
+        ),
       this.insertTokenIfCurrent(token, grant.refreshTokenId),
       this.touchClient(grant.clientId, now),
     ]);
@@ -3415,19 +3436,22 @@ class D1OAuthStore implements OAuthStore {
   async rotateRefresh(grant: Grant, expected: RefreshState, token: Token, _tokenTtl: number): Promise<boolean> {
     const now = nowSeconds();
     const [update] = await this.db.batch([
-      // Only while the grant exists and its refresh tokens are as this request read them
+      // Only while the grant exists, has not ended, and its refresh tokens are as this request read
+      // them. A grant from before 2026-12-29 has no end until its next refresh or the next cleanup.
       this.db
         .prepare(
-          `UPDATE oauth_grants SET record = ?, refresh_token_id = ?, previous_refresh_token_id = ?
-           WHERE user_id = ? AND grant_id = ? AND expires_at IS NULL
+          `UPDATE oauth_grants SET record = ?, refresh_token_id = ?, previous_refresh_token_id = ?, expires_at = ?
+           WHERE user_id = ? AND grant_id = ? AND auth_code_id IS NULL AND (expires_at IS NULL OR expires_at > ?)
              AND refresh_token_id IS ? AND previous_refresh_token_id IS ?`
         )
         .bind(
           JSON.stringify(grant),
           grant.refreshTokenId ?? null,
           grant.previousRefreshTokenId ?? null,
+          token.expiresAt + UNUSED_SIGN_IN_TTL,
           grant.userId,
           grant.id,
+          now,
           expected.refreshTokenId ?? null,
           expected.previousRefreshTokenId ?? null
         ),
@@ -3557,18 +3581,21 @@ export interface StoreCleanupPolicy {
   unusedClientDays: number;
 }
 
-/** What one cleanup removed */
+/** What one cleanup removed (and `endsSet`: how many sign-ins without an end got one) */
 export interface StoreCleanupResult {
+  endsSet: number;
   expiredTokens: number;
   expiredCodes: number;
+  unusedSignIns: number;
   grantsBeforeCutoff: number;
   unusedClients: number;
 }
 
 /**
  * Local modification (dOAuth): cleans the token store in one transaction: expired access tokens,
- * expired unexchanged codes (their grants), grants older than `grantsIssuedBefore` (refresh refuses
- * them anyway), then unused clients by `policy`.
+ * expired unexchanged codes (their grants), sign-ins that ended unused (UNUSED_SIGN_IN_TTL), grants
+ * older than `grantsIssuedBefore` (refresh refuses them anyway), then unused clients by `policy`.
+ * First, a sign-in from before 2026-12-29, which has no end, gets one: UNUSED_SIGN_IN_TTL from now.
  * @param env - Cloudflare Worker environment variables
  * @param policy - The cleanup policy, the grant cutoff (Unix seconds) and, for tests, the time
  */
@@ -3579,10 +3606,12 @@ export async function cleanOAuthStore(
   const db = oauthDb(env);
   const now = policy.now ?? nowSeconds();
   const day = 24 * 60 * 60;
-  const [tokens, codes, beforeCutoff, clients] = await db.batch([
+  const [ends, tokens, codes, unused, beforeCutoff, clients] = await db.batch([
+    db.prepare('UPDATE oauth_grants SET expires_at = ? WHERE expires_at IS NULL').bind(now + UNUSED_SIGN_IN_TTL),
     db.prepare('DELETE FROM oauth_tokens WHERE expires_at < ?').bind(now),
-    db.prepare('DELETE FROM oauth_grants WHERE expires_at IS NOT NULL AND expires_at <= ?').bind(now),
-    db.prepare('DELETE FROM oauth_grants WHERE expires_at IS NULL AND created_at < ?').bind(policy.grantsIssuedBefore ?? 0),
+    db.prepare('DELETE FROM oauth_grants WHERE auth_code_id IS NOT NULL AND expires_at <= ?').bind(now),
+    db.prepare('DELETE FROM oauth_grants WHERE auth_code_id IS NULL AND expires_at <= ?').bind(now),
+    db.prepare('DELETE FROM oauth_grants WHERE created_at < ?').bind(policy.grantsIssuedBefore ?? 0),
     db
       .prepare(
         `DELETE FROM oauth_clients
@@ -3593,11 +3622,32 @@ export async function cleanOAuthStore(
       .bind(now - policy.neverUsedClientDays * day, now - policy.unusedClientDays * day),
   ]);
   return {
+    endsSet: ends.meta.changes,
     expiredTokens: tokens.meta.changes,
     expiredCodes: codes.meta.changes,
+    unusedSignIns: unused.meta.changes,
     grantsBeforeCutoff: beforeCutoff.meta.changes,
     unusedClients: clients.meta.changes,
   };
+}
+
+/**
+ * Local modification (dOAuth, 2026-12-29): deletes a sign-in, with its access tokens, if its time
+ * without use is over (UNUSED_SIGN_IN_TTL). For the timer that then also revokes the provider's token
+ * (PendingLogins.revokeAtSignInEnd). A refresh that moves the end in the meantime wins: the check and
+ * the deletion are one statement.
+ * @param env - Cloudflare Worker environment variables (needs the OAUTH_DB binding)
+ * @returns null when the sign-in is over (deleted now, or gone before), otherwise its end (Unix seconds)
+ */
+export async function endUnusedSignIn(env: any, userId: string, grantId: string): Promise<number | null> {
+  const db = oauthDb(env);
+  const now = nowSeconds();
+  const [, left] = await db.batch([
+    db.prepare('DELETE FROM oauth_grants WHERE user_id = ? AND grant_id = ? AND expires_at <= ?').bind(userId, grantId, now),
+    db.prepare('SELECT expires_at FROM oauth_grants WHERE user_id = ? AND grant_id = ?').bind(userId, grantId),
+  ]);
+  if (left.results.length === 0) return null;
+  return left.results[0].expires_at ?? now + UNUSED_SIGN_IN_TTL;
 }
 
 /**
@@ -3749,9 +3799,10 @@ class OAuthHelpersImpl implements OAuthHelpers {
    * - For authorization code flow: generating an authorization code
    * - For implicit flow: generating an access token directly
    * @param options - Options specifying the grant details
-   * @returns A Promise resolving to an object containing the redirect URL
+   * @returns A Promise resolving to an object containing the redirect URL and (local modification,
+   * dOAuth) the new grant's ID
    */
-  async completeAuthorization(options: CompleteAuthorizationOptions): Promise<{ redirectTo: string }> {
+  async completeAuthorization(options: CompleteAuthorizationOptions): Promise<{ redirectTo: string; grantId: string }> {
     // Second line of defense: re-check the request against the client's registration, so that no
     // caller can send a code or token to an unregistered address or through a disabled flow,
     // even if the request never went through parseAuthRequest
@@ -3863,7 +3914,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
       // Set the fragment (hash) part of the URL
       redirectUrl.hash = fragment.toString();
 
-      return { redirectTo: redirectUrl.toString() };
+      return { redirectTo: redirectUrl.toString(), grantId };
     } else {
       console.log('[OAUTH_PROVIDER] Authorization code flow requested, generating authorization code');
       // Standard authorization code flow
@@ -3915,7 +3966,7 @@ class OAuthHelpersImpl implements OAuthHelpers {
       }
       // The redirect URL carries the authorization code, so log only where it goes
       console.log('[OAUTH_PROVIDER] Redirecting to:', redirectUrl.origin + redirectUrl.pathname);
-      return { redirectTo: redirectUrl.toString() };
+      return { redirectTo: redirectUrl.toString(), grantId };
     }
   }
 

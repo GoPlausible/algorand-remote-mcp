@@ -28,6 +28,7 @@ import {
 	renderApprovalDialog,
 	renderLoginErrorPage,
 	revokeOwnSession,
+	revokeUpstreamAtSignInEnd,
 	storePendingRecord,
 	takePendingRecord,
 } from "./workers-oauth-utils";
@@ -480,7 +481,7 @@ async function completeLogin(c: HandlerContext, login: PendingLogin): Promise<Re
 	const scope = authReqInfo.scope;
 
 	// Return back to the MCP client a new token
-	const { redirectTo } = await c.env.OAUTH_PROVIDER.completeAuthorization({
+	const { redirectTo, grantId } = await c.env.OAUTH_PROVIDER.completeAuthorization({
 		metadata: {
 			label: name,
 			provider, // Store the provider in metadata
@@ -496,6 +497,12 @@ async function completeLogin(c: HandlerContext, login: PendingLogin): Promise<Re
 		request: authReqInfo,
 		scope,
 		userId: id,
+	});
+	await revokeUpstreamAtSignInEnd(c.env.PENDING_LOGINS, {
+		userId: id,
+		grantId,
+		provider,
+		upstreamToken: accessToken,
 	});
 
 	return Response.redirect(redirectTo, 302);

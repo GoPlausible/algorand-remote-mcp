@@ -10,7 +10,7 @@ import { vi } from "vitest";
 import { OauthHandler } from "../src/oauth-handler";
 import type OAuthProvider from "../src/oauth-provider";
 import type { OAuthProviderOptions } from "../src/oauth-provider";
-import { PendingLogins } from "../src/pending-logins";
+import { PendingLogins, type SignInEnd } from "../src/pending-logins";
 
 export const BASE = "https://algorandmcp.goplausible.xyz";
 export const REDIRECT = "https://client.example/cb";
@@ -244,14 +244,14 @@ export function objectStorage() {
 
 /**
  * A PENDING_LOGINS namespace: one real PendingLogins object per name, called the way an RPC stub
- * is (arguments and results are structured clones)
+ * is (arguments and results are structured clones). `env` is what the objects' own code sees.
  */
-export function pendingLoginsNamespace() {
+export function pendingLoginsNamespace(env: any = {}) {
 	const objects = new Map<string, PendingLogins>();
 	const objectFor = (name: string) => {
 		let object = objects.get(name);
 		if (!object) {
-			object = new PendingLogins({ storage: objectStorage() } as any, {} as any);
+			object = new PendingLogins({ storage: objectStorage() } as any, env);
 			objects.set(name, object);
 		}
 		return object;
@@ -262,6 +262,8 @@ export function pendingLoginsNamespace() {
 		get: (id: string) => ({
 			put: (record: unknown, ttl: number) => objectFor(id).put(structuredClone(record), ttl),
 			take: async () => structuredClone(await objectFor(id).take()),
+			revokeAtSignInEnd: (signIn: SignInEnd) =>
+				objectFor(id).revokeAtSignInEnd(structuredClone(signIn)),
 		}),
 	};
 }
@@ -280,10 +282,9 @@ export function rateLimiter(limit = 10) {
 }
 
 export function makeEnv() {
-	return {
+	const env = {
 		OAUTH_DB: makeD1(),
 		ACCOUNTS_DB: makeAccountsD1(),
-		PENDING_LOGINS: pendingLoginsNamespace(),
 		REGISTER_RATE_LIMITER: rateLimiter(),
 		// GET and POST /authorize: 60 steps a minute per address, as in wrangler.jsonc
 		AUTHORIZE_RATE_LIMITER: rateLimiter(60),
@@ -296,6 +297,8 @@ export function makeEnv() {
 		LINKEDIN_CLIENT_ID: "linkedin-id",
 		LINKEDIN_CLIENT_SECRET: "linkedin-secret",
 	} as any;
+	env.PENDING_LOGINS = pendingLoginsNamespace(env);
+	return env;
 }
 
 export const providerOptions = (
@@ -370,6 +373,9 @@ export function installUpstream(world: UpstreamWorld): FetchCall[] {
 			}
 			if (url.startsWith("https://github.com/login/oauth/access_token")) {
 				return Response.json({ access_token: "github-access-token" });
+			}
+			if (url.startsWith("https://api.github.com/applications/")) {
+				return new Response(null, { status: 204 });
 			}
 			if (url === "https://api.github.com/user") return Response.json(world.github.user);
 			if (url === "https://api.github.com/user/emails") {
@@ -503,10 +509,15 @@ export async function startLogin(
 	return { res, location, state: location.searchParams.get("state") ?? "" };
 }
 
-/** A whole login through Google; returns the client's authorization code */
-export async function loginForCode(provider: OAuthProvider, env: any, clientId: string) {
+/** A whole login (through Google by default); returns the client's authorization code */
+export async function loginForCode(
+	provider: OAuthProvider,
+	env: any,
+	clientId: string,
+	upstream = "google",
+) {
 	const jar: Jar = new Map();
-	const { state } = await startLogin(provider, env, clientId, "google", jar);
+	const { state } = await startLogin(provider, env, clientId, upstream, jar);
 	const res = await call(provider, env, `/callback?code=upstream-code&state=${state}`, {}, jar);
 	if (res.status !== 302) throw new Error(`callback failed: ${res.status} ${await res.text()}`);
 	const back = new URL(res.headers.get("location") ?? "");
@@ -514,8 +525,13 @@ export async function loginForCode(provider: OAuthProvider, env: any, clientId: 
 }
 
 /** A whole login and the token exchange */
-export async function loginForTokens(provider: OAuthProvider, env: any, clientId: string) {
-	const code = await loginForCode(provider, env, clientId);
+export async function loginForTokens(
+	provider: OAuthProvider,
+	env: any,
+	clientId: string,
+	upstream = "google",
+) {
+	const code = await loginForCode(provider, env, clientId, upstream);
 	const res = await exchangeCode(provider, env, clientId, code, VERIFIER);
 	if (res.status !== 200) throw new Error(`token exchange failed: ${res.status}`);
 	return (await res.json()) as { access_token: string; refresh_token: string };
